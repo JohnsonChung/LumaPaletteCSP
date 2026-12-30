@@ -5,7 +5,9 @@ import {
   MIN_PALETTE_H,
   MIN_PALETTE_W,
   compensateOuterPhysicalSize,
+  computeEffectivePhysicalScale,
   computePalettePlacement,
+  computeViewportShortfallPhysicalSize,
   measurePaletteLogicalSize,
   toPhysicalPaletteSize,
 } from "../src/palette-layout.js";
@@ -21,7 +23,7 @@ function element({ width, height }) {
 test("intrinsic palette size defaults to safe 340x324 minimum in an oversized viewport", () => {
   const oversizedViewport = { scrollWidth: 380, scrollHeight: 360 };
   const topbar = element({ width: MIN_PALETTE_W, height: 32 });
-  const container = element({ width: 324, height: 288 });
+  const container = element({ width: 336, height: 288 });
 
   const size = measurePaletteLogicalSize(topbar, container, oversizedViewport);
 
@@ -40,6 +42,10 @@ test("intrinsic content can grow beyond the minimum palette size", () => {
 });
 
 test("toPhysicalPaletteSize scales up with ceil for fractional Windows DPI", () => {
+  assert.deepEqual(toPhysicalPaletteSize({ width: 340, height: 324 }, 1.1), {
+    width: 374,
+    height: 357,
+  });
   assert.deepEqual(toPhysicalPaletteSize({ width: 340, height: 324 }, 1.25), {
     width: 425,
     height: 405,
@@ -48,10 +54,52 @@ test("toPhysicalPaletteSize scales up with ceil for fractional Windows DPI", () 
     width: 510,
     height: 486,
   });
-  assert.deepEqual(toPhysicalPaletteSize({ width: 341, height: 325 }, 1.25), {
-    width: 427,
-    height: 407,
+});
+
+test("computeEffectivePhysicalScale captures 1.10x WebView2 scale when Win32 scaleFactor is 1.0", () => {
+  const scale = computeEffectivePhysicalScale({
+    targetWinScale: 1.0,
+    preMoveWinScale: 1.0,
+    devicePixelRatio: 1.1,
+    actualInnerWidth: 340,
+    cssViewportWidth: 340 / 1.1,
   });
+  assert.ok(Math.abs(scale - 1.1) < 1e-6);
+  assert.deepEqual(toPhysicalPaletteSize({ width: 340, height: 324 }, scale), {
+    width: 374,
+    height: 357,
+  });
+
+  // Moving from a 1.5x monitor to a 1.0x monitor without extra WebView zoom stays 1.0x
+  const crossMonitorNormal = computeEffectivePhysicalScale({
+    targetWinScale: 1.0,
+    preMoveWinScale: 1.5,
+    devicePixelRatio: 1.5,
+    actualInnerWidth: 510,
+    cssViewportWidth: 340,
+  });
+  assert.ok(Math.abs(crossMonitorNormal - 1.0) < 1e-6);
+});
+
+test("computeViewportShortfallPhysicalSize expands 340x324 window to 374x357 when CSS viewport is 309x295", () => {
+  const expanded = computeViewportShortfallPhysicalSize(
+    { width: 340, height: 324 },
+    { width: 340 / 1.1, height: 324 / 1.1 },
+    { width: 340, height: 324 },
+    1.1,
+  );
+  assert.deepEqual(expanded, { width: 374, height: 357 });
+
+  // No-op when CSS viewport already fits logicalSize
+  assert.deepEqual(
+    computeViewportShortfallPhysicalSize(
+      { width: 340, height: 324 },
+      { width: 340, height: 324 },
+      { width: 374, height: 357 },
+      1.1,
+    ),
+    { width: 374, height: 357 },
+  );
 });
 
 test("compensateOuterPhysicalSize adds shortfall when Win32 innerSize is smaller than target", () => {

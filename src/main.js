@@ -4,8 +4,10 @@ import { updateInfoBar } from "./ui.js";
 import { hexToRgb, rgbToHex } from "./oklch.js";
 import {
   measurePaletteLogicalSize,
+  computeEffectivePhysicalScale,
   toPhysicalPaletteSize,
   compensateOuterPhysicalSize,
+  computeViewportShortfallPhysicalSize,
   computePalettePlacement,
 } from "./palette-layout.js";
 
@@ -123,17 +125,32 @@ function makePhysicalSize(width, height) {
   return new LogicalSize(width, height).toPhysical(1);
 }
 
-async function resolveScaleFactor(win, monitor) {
-  if (Number.isFinite(monitor?.scaleFactor) && monitor.scaleFactor > 0) {
-    return monitor.scaleFactor;
-  }
+function readCssViewport() {
+  return {
+    width:
+      window.visualViewport?.width ||
+      window.innerWidth ||
+      document.documentElement?.clientWidth ||
+      0,
+    height:
+      window.visualViewport?.height ||
+      window.innerHeight ||
+      document.documentElement?.clientHeight ||
+      0,
+  };
+}
+
+async function resolveWinScaleFactor(win, monitor) {
   try {
     const winScale = await win.scaleFactor();
     if (Number.isFinite(winScale) && winScale > 0) return winScale;
   } catch (e) {
     console.warn("win.scaleFactor:", e);
   }
-  return window.devicePixelRatio || 1;
+  if (Number.isFinite(monitor?.scaleFactor) && monitor.scaleFactor > 0) {
+    return monitor.scaleFactor;
+  }
+  return 1;
 }
 
 async function applyVerifiedPhysicalSize(win, targetPhysical) {
@@ -174,7 +191,21 @@ async function showPaletteAt(x, y, r, g, b, slot) {
     document.querySelector(".container"),
   );
 
-  const initialScale = await resolveScaleFactor(win, monitor);
+  const preMoveWinScale = await resolveWinScaleFactor(win, monitor);
+  const preMoveInner = await win.innerSize().catch(() => null);
+  const preMoveViewport = readCssViewport();
+  const targetMonitorScale =
+    Number.isFinite(monitor?.scaleFactor) && monitor.scaleFactor > 0
+      ? monitor.scaleFactor
+      : preMoveWinScale;
+
+  const initialScale = computeEffectivePhysicalScale({
+    targetWinScale: targetMonitorScale,
+    preMoveWinScale,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    actualInnerWidth: preMoveInner?.width || 0,
+    cssViewportWidth: preMoveViewport.width,
+  });
   const initialPhysical = toPhysicalPaletteSize(logicalSize, initialScale);
   let pos = computePalettePlacement(
     x,
@@ -190,16 +221,16 @@ async function showPaletteAt(x, y, r, g, b, slot) {
   // context before sizing, then verify innerSize before showing the popup.
   await win.setPosition(new PhysicalPosition(pos.x, pos.y));
 
-  let activeScale = initialScale;
-  try {
-    const winScale = await win.scaleFactor();
-    if (Number.isFinite(winScale) && winScale > 0) activeScale = winScale;
-  } catch (e) {
-    console.warn("post-move scaleFactor:", e);
-  }
-
-  const targetPhysical = toPhysicalPaletteSize(logicalSize, activeScale);
-  const appliedSize = await applyVerifiedPhysicalSize(win, targetPhysical);
+  const activeWinScale = await resolveWinScaleFactor(win, monitor);
+  const targetScale = computeEffectivePhysicalScale({
+    targetWinScale: activeWinScale,
+    preMoveWinScale,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    actualInnerWidth: preMoveInner?.width || 0,
+    cssViewportWidth: preMoveViewport.width,
+  });
+  const targetPhysical = toPhysicalPaletteSize(logicalSize, targetScale);
+  let appliedSize = await applyVerifiedPhysicalSize(win, targetPhysical);
 
   if (
     appliedSize.width !== initialPhysical.width ||
@@ -221,6 +252,36 @@ async function showPaletteAt(x, y, r, g, b, slot) {
   }
 
   await win.show();
+
+  // Closed-loop check against the live visible WebView2 CSS viewport (catches
+  // Windows Accessibility TextScaleFactor / custom DPR even on first show).
+  const liveViewport = readCssViewport();
+  const viewportCorrected = computeViewportShortfallPhysicalSize(
+    logicalSize,
+    liveViewport,
+    appliedSize,
+    window.devicePixelRatio || 1,
+  );
+  if (
+    viewportCorrected.width > appliedSize.width ||
+    viewportCorrected.height > appliedSize.height
+  ) {
+    const correctedPos = computePalettePlacement(
+      x,
+      y,
+      viewportCorrected.width,
+      viewportCorrected.height,
+      bounds,
+      paletteOffset,
+      EDGE_GAP,
+    );
+    if (correctedPos.x !== pos.x || correctedPos.y !== pos.y) {
+      pos = correctedPos;
+      await win.setPosition(new PhysicalPosition(pos.x, pos.y));
+    }
+    appliedSize = await applyVerifiedPhysicalSize(win, viewportCorrected);
+  }
+
   await win.setFocus();
 }
 
@@ -236,8 +297,17 @@ async function preparePaletteWindow() {
     document.querySelector(".topbar"),
     document.querySelector(".container"),
   );
-  const scaleFactor = await resolveScaleFactor(win, monitor);
-  const targetPhysical = toPhysicalPaletteSize(logicalSize, scaleFactor);
+  const winScale = await resolveWinScaleFactor(win, monitor);
+  const actualInner = await win.innerSize().catch(() => null);
+  const cssViewport = readCssViewport();
+  const effectiveScale = computeEffectivePhysicalScale({
+    targetWinScale: monitor?.scaleFactor || winScale,
+    preMoveWinScale: winScale,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    actualInnerWidth: actualInner?.width || 0,
+    cssViewportWidth: cssViewport.width,
+  });
+  const targetPhysical = toPhysicalPaletteSize(logicalSize, effectiveScale);
   await applyVerifiedPhysicalSize(win, targetPhysical);
 }
 
@@ -479,6 +549,15 @@ gamutBtn.addEventListener("click", () => {
     console.warn("set_gamut_warning:", e),
   );
 });
+
+// Prevent accidental Ctrl+wheel zoom gestures on the fixed-layout popup.
+window.addEventListener(
+  "wheel",
+  (e) => {
+    if (e.ctrlKey) e.preventDefault();
+  },
+  { passive: false },
+);
 
 bootstrap();
 window.__luma = { wheel, slider, setColor, setLightness, invoke };

@@ -22,11 +22,46 @@ export function measurePaletteLogicalSize(topbar, container) {
   return { width, height };
 }
 
+export function computeEffectivePhysicalScale({
+  targetWinScale = 1,
+  preMoveWinScale = targetWinScale,
+  devicePixelRatio = 1,
+  actualInnerWidth = 0,
+  cssViewportWidth = 0,
+} = {}) {
+  const winScale =
+    Number.isFinite(targetWinScale) && targetWinScale > 0 ? targetWinScale : 1;
+  const baseWinScale =
+    Number.isFinite(preMoveWinScale) && preMoveWinScale > 0
+      ? preMoveWinScale
+      : winScale;
+  const dpr =
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
+      ? devicePixelRatio
+      : baseWinScale;
+
+  // Captures any extra Chromium/WebView2 scale on top of Win32 monitor DPI,
+  // such as Windows 11 Accessibility Text Size (e.g. 110% -> 1.10x while Win32 DPI is 1.00x).
+  const measuredCssScale =
+    actualInnerWidth > 0 && cssViewportWidth > 0
+      ? actualInnerWidth / cssViewportWidth
+      : 0;
+  const preMoveCssScale = Math.max(dpr, measuredCssScale);
+  const webviewMultiplier =
+    preMoveCssScale > 0 ? Math.max(1, preMoveCssScale / baseWinScale) : 1;
+
+  return winScale * webviewMultiplier;
+}
+
+function ceilScaled(px, scale) {
+  return Math.ceil(Math.round(px * scale * 1e6) / 1e6);
+}
+
 export function toPhysicalPaletteSize(logicalSize, scaleFactor = 1) {
   const scale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
   return {
-    width: Math.ceil(logicalSize.width * scale),
-    height: Math.ceil(logicalSize.height * scale),
+    width: ceilScaled(logicalSize.width, scale),
+    height: ceilScaled(logicalSize.height, scale),
   };
 }
 
@@ -43,6 +78,39 @@ export function compensateOuterPhysicalSize(
   return {
     width: requestedOuter.width + missingW,
     height: requestedOuter.height + missingH,
+  };
+}
+
+export function computeViewportShortfallPhysicalSize(
+  logicalSize,
+  cssViewport,
+  appliedPhysical,
+  devicePixelRatio = 1,
+) {
+  const vpW = cssViewport?.width || 0;
+  const vpH = cssViewport?.height || 0;
+  if (!(vpW > 0) || !(vpH > 0)) {
+    return { width: appliedPhysical.width, height: appliedPhysical.height };
+  }
+  // Allow tiny subpixel float tolerance (0.5 CSS px) before triggering expansion.
+  if (vpW >= logicalSize.width - 0.5 && vpH >= logicalSize.height - 0.5) {
+    return { width: appliedPhysical.width, height: appliedPhysical.height };
+  }
+  const baseDpr =
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
+      ? devicePixelRatio
+      : 1;
+  const liveScaleX = Math.max(baseDpr, appliedPhysical.width / vpW);
+  const liveScaleY = Math.max(baseDpr, appliedPhysical.height / vpH);
+  return {
+    width: Math.max(
+      appliedPhysical.width,
+      ceilScaled(logicalSize.width, liveScaleX),
+    ),
+    height: Math.max(
+      appliedPhysical.height,
+      ceilScaled(logicalSize.height, liveScaleY),
+    ),
   };
 }
 

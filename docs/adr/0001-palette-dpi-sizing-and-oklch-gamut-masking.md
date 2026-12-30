@@ -42,6 +42,12 @@
 4. **移除 `innerSize()` 實際工作區校驗**
    - `v0.1.3` 移除了 `win.innerSize()` 的實體像素比對邏輯；一旦 Win32 視窗實際 client area 因 DPI 捨入或邊框樣式小於預期實體高度，前端無從補償。
 
+5. **Win32 `scaleFactor`（`1.0`）與 WebView2 內部實際渲染倍率（`1.10x`）脫鉤（實機截圖驗證）**
+   - 實機截圖逐像素量測顯示：視窗外框為精確的 `340 × 324` 實體像素（`1.00x`），但 WebView2 內部 `#wheel` 灰圓直徑渲染為 `306px`（`306 / 278 = 1.1007`，即 **`1.10x` / 110%**）、`.topbar` 高度渲染為 `35px`（`32 × 1.10`）、`#slider` 左緣位於 `326px`（`296 × 1.10`）。完整顯示實際需要 `374 × 357` 實體像素，導致右側 `⚠` 按鈕、滑桿右半部與色輪圓底被裁切。
+   - 成因有二：
+     1. Windows 11「協助工具 → 文字大小（`TextScaleFactor`，例如 110%）」或 WebView2 記憶於 `%LOCALAPPDATA%\com.ubird.luma-palette-csp\EBWebView` 的 `ZoomFactor`（`1.10`）會放大 Chromium 的 `window.devicePixelRatio`（`1.10`），但 Win32 `monitor.scaleFactor` 與 `win.scaleFactor()` 仍回傳 `1.00`。
+     2. 若僅信賴 Win32 `scaleFactor` 而不納入 `window.devicePixelRatio` 與實測 CSS 可視區（`window.innerWidth` / `window.innerHeight`），實體視窗將永遠少算該額外倍率。
+
 ### 2.2 OKLCH 色域遮罩未生效與未持久化的成因
 
 1. **預設值與設計展示（`OKLCHdemo.png`）不一致**
@@ -108,21 +114,17 @@ flowchart TD
    - `.topbar`（`32px`）+ `.container`（`280px` 畫布 + `4px` 下內距 = `284px`）+ 安全緩衝 = **`320px`**（或 `324px`）。
    - 將 `MIN_PALETTE_H` 與 `src-tauri/tauri.conf.json` 中 `main` 視窗的初始 `height` 由 `310` 同步上調至 **`324`**（`width` 維持 `340`），確保即使在任何未完成動態縮放的邊界情境下也絕不裁切底部。
 
-### 決策 C：以「先移至目標螢幕、再套用實體尺寸並校驗 `innerSize`」重構視窗喚出流程
+### 決策 C：鎖定 WebView 縮放為 `1.0`，並以「先定位、納入 WebView 實測像素比、閉迴路校驗 CSS 可視區」重構喚出流程
 
-重構 `src/main.js` 的 `showPaletteAt()` 與 `resizePaletteForMonitor()`，遵循以下順序：
-
-1. **移除隱藏狀態下的 `requestAnimationFrame` 等待**：不再於 `visible: false` 時 `await nextFrame()`，避免 Chromium / WebView2 對隱藏視窗節流。
-2. **以目標螢幕 `scaleFactor` 計算實體尺寸與落點座標**：
-   - 由 `measurePaletteLogicalSize(topbar, container)` 取得邏輯寬高 `(lw, lh)`。
-   - 以 `monitorForPoint(x, y)` 取得目標螢幕的 `scaleFactor`（回退至 `await win.scaleFactor()` 或 `window.devicePixelRatio || 1`），算出預期實體像素 `pw = Math.ceil(lw * scaleFactor)`、`ph = Math.ceil(lh * scaleFactor)`。
-   - 依 `paletteOffset` 與 `monitorBounds(monitor)` 完成螢幕邊界翻轉與夾限，得出 `(wx, wy)`。
-3. **先定位、後設尺寸（Position before Size）**：
-   - 先執行 `await win.setPosition(new PhysicalPosition(wx, wy))`，讓視窗進入目標螢幕的 Win32 DPI 上下文。
-   - 再以 `PhysicalSize(pw, ph)` 呼叫 `await win.setSize(...)` 設定視窗大小。
-4. **`innerSize()` 實測補償後才顯示（Verify before Show）**：
-   - 讀取 `const actual = await win.innerSize()`；若 `actual.width < pw` 或 `actual.height < ph`（例如外框或 fractional DPI 捨入短少 `1~2px`），將差額 `(pw - actual.width, ph - actual.height)` 補回 `PhysicalSize` 並重新夾限位置。
-   - 最後才呼叫 `await win.show()` 與 `await win.setFocus()`，完整保留 `AGENTS.md` 規範的單階段無閃爍喚出體驗。
+1. **鎖定調色盤 WebView 頁面縮放（`src-tauri/tauri.conf.json`、`src-tauri/src/lib.rs`、`src/main.js`）**：
+   - 於 `tauri.conf.json` 顯式設定 `"zoomHotkeysEnabled": false`，並在 `lib.rs` 初始化 `main` 視窗時執行 `let _ = win.set_zoom(1.0);`，啟動即清除 `EBWebView` 設定檔中可能殘留的非 `1.0` `ZoomFactor`，同時於前端攔截 `Ctrl + 滾輪` 預設縮放。
+2. **移除隱藏狀態下的 `requestAnimationFrame` 等待**：不再於 `visible: false` 時 `await nextFrame()`，避免 Chromium / WebView2 對隱藏視窗節流。
+3. **結合 Win32 DPI 與 WebView2 實測倍率（支援 Windows 協助工具文字縮放如 `110%`）**：
+   - 搬移前計算 WebView 相對於 Win32 DPI 的額外倍率 `webviewMultiplier = max(1, max(devicePixelRatio, actualInnerWidth / window.innerWidth) / preMoveWinScale)`。
+   - 先執行 `await win.setPosition(new PhysicalPosition(wx, wy))` 移至目標螢幕，取得目標螢幕 `activeWinScale` 後，以 `effectiveScale = activeWinScale * webviewMultiplier` 換算預期實體像素 `PhysicalSize(pw, ph)`。
+4. **`innerSize()` 與顯示後 CSS viewport（`window.innerWidth` / `window.innerHeight`）雙重閉迴路補償**：
+   - 顯示前透過 `win.innerSize()` 補償任何 Win32 client area 短少像素。
+   - `await win.show()` 後立即比對實際 CSS 可視區 `window.innerWidth` / `window.innerHeight` 與 `logicalSize`；若因系統輔助縮放或首次顯示使 CSS 可視區仍小於 `logicalSize`，立即依實測像素比補齊實體視窗尺寸並重新夾限座標。
 
 ---
 

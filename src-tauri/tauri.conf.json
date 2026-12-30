@@ -20,7 +20,8 @@
         "skipTaskbar": true,
         "visible": false,
         "transparent": false,
-        "focus": true
+        "focus": true,
+        "zoomHotkeysEnabled": false
       },
       {
         "label": "settings",

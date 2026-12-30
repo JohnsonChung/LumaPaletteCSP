@@ -9,6 +9,7 @@ html, body {
   font-size: 12px;
   box-sizing: border-box;
   user-select: none;
+  touch-action: none;
   overflow: hidden;
   -webkit-user-select: none;
 }
@@ -24,7 +25,7 @@ body {
   box-sizing: border-box;
   min-width: 340px;
   min-height: 32px;
-  padding: 4px 6px;
+  padding: 4px 8px;
   gap: 4px;
   line-height: 18px;
 }
@@ -70,12 +71,13 @@ body {
   display: flex;
   box-sizing: border-box;
   width: max-content;
-  padding: 0 4px 8px;
-  gap: 12px;
+  padding: 0 8px 8px;
+  gap: 16px;
 }
 
 #wheel, #slider {
   display: block;
   flex: 0 0 auto;
+  touch-action: none;
   cursor: crosshair;
 }

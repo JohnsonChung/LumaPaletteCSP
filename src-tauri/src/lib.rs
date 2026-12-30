@@ -202,8 +202,10 @@ pub fn run() {
                 });
             }
 
-            // Hide the main window when it loses focus (click-outside-to-dismiss).
+            // Hide the main window when it loses focus (click-outside-to-dismiss),
+            // and reset any persisted WebView2 zoom factor back to 1.0.
             if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_zoom(1.0);
                 let win_clone = win.clone();
                 win.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
