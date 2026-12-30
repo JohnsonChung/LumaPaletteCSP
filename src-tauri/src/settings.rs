@@ -40,6 +40,9 @@ pub struct Settings {
     /// "center"       (pin at cursor, palette centered on cursor).
     #[serde(default = "default_palette_offset")]
     pub palette_offset: String,
+    /// Whether out-of-sRGB regions are masked on perceptual wheels (OKLCH / Lab).
+    #[serde(default = "always_true")]
+    pub gamut_warning: bool,
 }
 
 fn default_hotkey() -> String {
@@ -67,6 +70,7 @@ impl Default for Settings {
             has_seen_welcome: false,
             notify_on_startup: true,
             palette_offset: default_palette_offset(),
+            gamut_warning: true,
         }
     }
 }
@@ -136,5 +140,39 @@ impl SettingsStore {
 impl Default for SettingsStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn default_settings_enable_gamut_warning() {
+        let s = Settings::default();
+        assert!(s.gamut_warning);
+        assert_eq!(s.wheel_type, "oklch");
+    }
+
+    #[test]
+    fn legacy_settings_json_without_gamut_warning_defaults_to_true() {
+        let legacy = r#"{
+            "restrict_to_csp": false,
+            "wheel_type": "oklch",
+            "palette_offset": "bottom-right"
+        }"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("deserialize legacy settings");
+        assert!(parsed.gamut_warning);
+    }
+
+    #[test]
+    fn explicit_gamut_warning_false_is_preserved() {
+        let saved = r#"{
+            "restrict_to_csp": true,
+            "wheel_type": "oklch",
+            "gamut_warning": false
+        }"#;
+        let parsed: Settings = serde_json::from_str(saved).expect("deserialize saved settings");
+        assert!(!parsed.gamut_warning);
     }
 }

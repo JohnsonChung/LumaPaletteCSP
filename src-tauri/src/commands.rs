@@ -394,6 +394,13 @@ pub fn set_palette_offset(app: AppHandle, state: State<'_, AppState>, offset: St
 }
 
 #[tauri::command]
+pub fn set_gamut_warning(app: AppHandle, state: State<'_, AppState>, enabled: bool) {
+    state.settings.update(|s| s.gamut_warning = enabled);
+    let _ = app.emit("gamut-warning-changed", enabled);
+    let _ = app.emit("settings-changed", state.settings.get());
+}
+
+#[tauri::command]
 pub fn set_global_hotkey(
     app: AppHandle,
     state: State<'_, AppState>,
