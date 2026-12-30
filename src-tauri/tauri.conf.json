@@ -13,7 +13,7 @@
         "label": "main",
         "title": "Luma Palette",
         "width": 340,
-        "height": 310,
+        "height": 324,
         "decorations": false,
         "resizable": false,
         "alwaysOnTop": true,

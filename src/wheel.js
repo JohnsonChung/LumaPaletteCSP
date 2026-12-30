@@ -127,11 +127,18 @@ function pointForLab(a, b) {
   };
 }
 
+function createImageBuffer(ctx, size) {
+  if (ctx && typeof ctx.createImageData === "function") {
+    return ctx.createImageData(size, size);
+  }
+  return new ImageData(size, size);
+}
+
 // -------- OKLCH wheel --------
 
-function renderOklchImage(L, gamutWarning) {
+function renderOklchImage(L, gamutWarning = true, ctx = null) {
   const size = WHEEL_RADIUS * 2;
-  const img = new ImageData(size, size);
+  const img = createImageBuffer(ctx, size);
   const d = img.data;
 
   for (let y = 0; y < size; y++) {
@@ -169,18 +176,20 @@ class OklchWheel {
     setupCanvas(canvas);
     this.cachedImage = null;
     this.currentL = 0.65;
-    this.gamutWarning = false;
+    this.gamutWarning = true;
     this.currentHex = "#808080";
     this.selectedPoint = this._pointForHex(this.currentHex);
   }
   render(L) {
     this.currentL = L;
-    this.cachedImage = renderOklchImage(L, this.gamutWarning);
+    this.cachedImage = renderOklchImage(L, this.gamutWarning, this.ctx);
     this._draw();
   }
   setGamutWarning(on, rerender = true) {
-    this.gamutWarning = on;
-    if (rerender) this.render(this.currentL);
+    const next = Boolean(on);
+    const changed = this.gamutWarning !== next;
+    this.gamutWarning = next;
+    if (rerender && (changed || !this.cachedImage)) this.render(this.currentL);
   }
   setCurrentColor(hex, markerAt) {
     this.currentHex = hex;
@@ -364,9 +373,9 @@ class HslWheel {
 
 // -------- Photoshop-style Lab wheel (x=a, y=b, slider/current color=L) --------
 
-function renderLabImage(L, gamutWarning) {
+function renderLabImage(L, gamutWarning = true, ctx = null) {
   const size = WHEEL_RADIUS * 2;
-  const img = new ImageData(size, size);
+  const img = createImageBuffer(ctx, size);
   const d = img.data;
   const labL = L * 100;
   for (let y = 0; y < size; y++) {
@@ -393,18 +402,20 @@ class LabWheel {
     setupCanvas(canvas);
     this.cachedImage = null;
     this.currentL = 0.5;
-    this.gamutWarning = false;
+    this.gamutWarning = true;
     this.currentHex = "#808080";
     this.selectedPoint = this._pointForHex(this.currentHex);
   }
   render(L) {
     this.currentL = L;
-    this.cachedImage = renderLabImage(L, this.gamutWarning);
+    this.cachedImage = renderLabImage(L, this.gamutWarning, this.ctx);
     this._draw();
   }
   setGamutWarning(on, rerender = true) {
-    this.gamutWarning = on;
-    if (rerender) this.render(this.currentL);
+    const next = Boolean(on);
+    const changed = this.gamutWarning !== next;
+    this.gamutWarning = next;
+    if (rerender && (changed || !this.cachedImage)) this.render(this.currentL);
   }
   setCurrentColor(hex, markerAt) {
     this.currentHex = hex;

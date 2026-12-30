@@ -2,12 +2,22 @@ import { createWheel, WHEEL_RADIUS } from "./wheel.js";
 import { SliderRenderer } from "./slider.js";
 import { updateInfoBar } from "./ui.js";
 import { hexToRgb, rgbToHex } from "./oklch.js";
-import { measurePaletteLogicalSize } from "./palette-layout.js";
+import {
+  measurePaletteLogicalSize,
+  toPhysicalPaletteSize,
+  compensateOuterPhysicalSize,
+  computePalettePlacement,
+} from "./palette-layout.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const { getCurrentWindow, LogicalSize, PhysicalPosition } = window.__TAURI__.window;
-const { availableMonitors } = window.__TAURI__.window;
+const {
+  getCurrentWindow,
+  LogicalSize,
+  PhysicalSize,
+  PhysicalPosition,
+  availableMonitors,
+} = window.__TAURI__.window;
 
 const wheelCanvas = document.getElementById("wheel");
 let wheel = createWheel(wheelCanvas, "oklch");
@@ -23,7 +33,7 @@ let paletteOffset = "bottom-right";
 let language = "en";
 let currentSlot = 0; // 0 = main, 1 = sub
 let infoMode = { kind: "status", key: "waitingCsp" };
-let gamutWarning = false;
+let gamutWarning = true;
 
 const EDGE_GAP = 30;
 
@@ -106,6 +116,49 @@ function setLightness(L) {
   return hex;
 }
 
+function makePhysicalSize(width, height) {
+  if (typeof PhysicalSize === "function") {
+    return new PhysicalSize(width, height);
+  }
+  return new LogicalSize(width, height).toPhysical(1);
+}
+
+async function resolveScaleFactor(win, monitor) {
+  if (Number.isFinite(monitor?.scaleFactor) && monitor.scaleFactor > 0) {
+    return monitor.scaleFactor;
+  }
+  try {
+    const winScale = await win.scaleFactor();
+    if (Number.isFinite(winScale) && winScale > 0) return winScale;
+  } catch (e) {
+    console.warn("win.scaleFactor:", e);
+  }
+  return window.devicePixelRatio || 1;
+}
+
+async function applyVerifiedPhysicalSize(win, targetPhysical) {
+  await win.setSize(makePhysicalSize(targetPhysical.width, targetPhysical.height));
+  let finalSize = targetPhysical;
+  try {
+    const actualInner = await win.innerSize();
+    const compensated = compensateOuterPhysicalSize(
+      targetPhysical,
+      actualInner,
+      targetPhysical,
+    );
+    if (
+      compensated.width !== targetPhysical.width ||
+      compensated.height !== targetPhysical.height
+    ) {
+      await win.setSize(makePhysicalSize(compensated.width, compensated.height));
+      finalSize = compensated;
+    }
+  } catch (e) {
+    console.warn("win.innerSize:", e);
+  }
+  return finalSize;
+}
+
 async function showPaletteAt(x, y, r, g, b, slot) {
   if (slot != null) currentSlot = slot;
   if (r != null && g != null && b != null) {
@@ -115,52 +168,60 @@ async function showPaletteAt(x, y, r, g, b, slot) {
   }
   const win = getCurrentWindow();
   const monitor = await monitorForPoint(x, y);
-  const targetSize = await resizePaletteForMonitor(win, monitor);
-  const pw = targetSize.width;
-  const ph = targetSize.height;
   const bounds = monitorBounds(monitor);
-
-  let wx, wy;
-  switch (paletteOffset) {
-    case "bottom-left":
-      wx = x - pw - EDGE_GAP; wy = y + EDGE_GAP; break;
-    case "top-right":
-      wx = x + EDGE_GAP; wy = y - ph - EDGE_GAP; break;
-    case "top-left":
-      wx = x - pw - EDGE_GAP; wy = y - ph - EDGE_GAP; break;
-    case "center":
-      wx = x - Math.round(pw / 2); wy = y - Math.round(ph / 2); break;
-    case "bottom-right":
-    default:
-      wx = x + EDGE_GAP; wy = y + EDGE_GAP; break;
-  }
-
-  // Flip to the opposite side if we'd spill off the monitor the cursor is on.
-  if (wx + pw > bounds.right) wx = x - pw - EDGE_GAP;
-  if (wx < bounds.left) wx = x + EDGE_GAP;
-  if (wy + ph > bounds.bottom) wy = y - ph - EDGE_GAP;
-  if (wy < bounds.top) wy = y + EDGE_GAP;
-
-  wx = clampWindowAxis(wx, pw, bounds.left, bounds.right);
-  wy = clampWindowAxis(wy, ph, bounds.top, bounds.bottom);
-
-  await win.setPosition(new PhysicalPosition(wx, wy));
-  await win.show();
-  await win.setFocus();
-}
-
-async function resizePaletteForMonitor(win, monitor) {
-  const measured = measurePaletteLogicalSize(
+  const logicalSize = measurePaletteLogicalSize(
     document.querySelector(".topbar"),
     document.querySelector(".container"),
   );
-  const logicalSize = new LogicalSize(measured.width, measured.height);
-  await win.setSize(logicalSize);
-  await nextFrame();
-  await win.setSize(logicalSize);
 
-  const scaleFactor = monitor?.scaleFactor || window.devicePixelRatio || 1;
-  return logicalSize.toPhysical(scaleFactor);
+  const initialScale = await resolveScaleFactor(win, monitor);
+  const initialPhysical = toPhysicalPaletteSize(logicalSize, initialScale);
+  let pos = computePalettePlacement(
+    x,
+    y,
+    initialPhysical.width,
+    initialPhysical.height,
+    bounds,
+    paletteOffset,
+    EDGE_GAP,
+  );
+
+  // Move to the target monitor first so Win32/WebView2 adopt that monitor's DPI
+  // context before sizing, then verify innerSize before showing the popup.
+  await win.setPosition(new PhysicalPosition(pos.x, pos.y));
+
+  let activeScale = initialScale;
+  try {
+    const winScale = await win.scaleFactor();
+    if (Number.isFinite(winScale) && winScale > 0) activeScale = winScale;
+  } catch (e) {
+    console.warn("post-move scaleFactor:", e);
+  }
+
+  const targetPhysical = toPhysicalPaletteSize(logicalSize, activeScale);
+  const appliedSize = await applyVerifiedPhysicalSize(win, targetPhysical);
+
+  if (
+    appliedSize.width !== initialPhysical.width ||
+    appliedSize.height !== initialPhysical.height
+  ) {
+    const adjustedPos = computePalettePlacement(
+      x,
+      y,
+      appliedSize.width,
+      appliedSize.height,
+      bounds,
+      paletteOffset,
+      EDGE_GAP,
+    );
+    if (adjustedPos.x !== pos.x || adjustedPos.y !== pos.y) {
+      pos = adjustedPos;
+      await win.setPosition(new PhysicalPosition(pos.x, pos.y));
+    }
+  }
+
+  await win.show();
+  await win.setFocus();
 }
 
 async function preparePaletteWindow() {
@@ -171,11 +232,13 @@ async function preparePaletteWindow() {
   } catch (e) {
     console.warn("prepare availableMonitors:", e);
   }
-  await resizePaletteForMonitor(win, monitor);
-}
-
-function nextFrame() {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  const logicalSize = measurePaletteLogicalSize(
+    document.querySelector(".topbar"),
+    document.querySelector(".container"),
+  );
+  const scaleFactor = await resolveScaleFactor(win, monitor);
+  const targetPhysical = toPhysicalPaletteSize(logicalSize, scaleFactor);
+  await applyVerifiedPhysicalSize(win, targetPhysical);
 }
 
 async function monitorForPoint(x, y) {
@@ -220,11 +283,6 @@ function distanceToMonitor(monitor, x, y) {
   const cx = Math.max(bounds.left, Math.min(x, bounds.right));
   const cy = Math.max(bounds.top, Math.min(y, bounds.bottom));
   return (x - cx) ** 2 + (y - cy) ** 2;
-}
-
-function clampWindowAxis(pos, size, min, max) {
-  if (size >= max - min) return min;
-  return Math.max(min, Math.min(pos, max - size));
 }
 
 async function bootstrap() {
@@ -281,7 +339,14 @@ async function bootstrap() {
     const settings = await invoke("get_settings");
     if (settings) {
       language = settings.language || "en";
-      if (settings.wheel_type) swapWheel(settings.wheel_type);
+      if (typeof settings.gamut_warning === "boolean") {
+        gamutWarning = settings.gamut_warning;
+      }
+      if (settings.wheel_type) {
+        swapWheel(settings.wheel_type);
+      } else {
+        applyGamutWarningState();
+      }
       if (settings.palette_offset) {
         paletteOffset = settings.palette_offset;
       }
@@ -295,10 +360,20 @@ async function bootstrap() {
     paletteOffset = evt.payload;
   });
 
+  listen("gamut-warning-changed", (evt) => {
+    if (typeof evt.payload === "boolean") {
+      gamutWarning = evt.payload;
+      applyGamutWarningState();
+    }
+  });
+
   listen("settings-changed", (evt) => {
     const settings = evt.payload || {};
     language = settings.language || language;
     if (settings.palette_offset) paletteOffset = settings.palette_offset;
+    if (typeof settings.gamut_warning === "boolean") {
+      gamutWarning = settings.gamut_warning;
+    }
     applyGamutWarningState();
     refreshPaletteInfo();
   });
@@ -400,6 +475,9 @@ gamutBtn.addEventListener("click", () => {
   if (!wheelSupportsGamutWarning()) return;
   gamutWarning = !gamutWarning;
   applyGamutWarningState();
+  invoke("set_gamut_warning", { enabled: gamutWarning }).catch((e) =>
+    console.warn("set_gamut_warning:", e),
+  );
 });
 
 bootstrap();

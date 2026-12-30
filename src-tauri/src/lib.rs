@@ -251,6 +251,7 @@ pub fn run() {
             commands::get_settings,
             commands::set_wheel_type,
             commands::set_palette_offset,
+            commands::set_gamut_warning,
             commands::set_show_after_alt_pick,
             commands::set_language,
             commands::set_global_hotkey,
