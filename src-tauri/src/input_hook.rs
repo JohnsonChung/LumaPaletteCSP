@@ -1,5 +1,58 @@
-// Windows-only low-level hooks for ALT+click and the user shortcut. Hooks pass
-// events through to Windows; they should never consume typing in other apps.
+// Windows-only low-level hooks for ALT+click, outside-click dismissal, Escape,
+// and the user shortcut. Hooks pass normal events through to Windows; only
+// Escape while the palette is open is swallowed so it doesn't deselect in CSP.
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
+static PALETTE_HWND: AtomicIsize = AtomicIsize::new(0);
+static ARMED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_palette_visible(visible: bool) {
+    PALETTE_VISIBLE.store(visible, Ordering::Relaxed);
+}
+
+pub fn take_palette_visible() -> bool {
+    PALETTE_VISIBLE.swap(false, Ordering::Relaxed)
+}
+
+pub fn palette_visible() -> bool {
+    PALETTE_VISIBLE.load(Ordering::Relaxed)
+}
+
+pub fn set_palette_hwnd(hwnd: isize) {
+    PALETTE_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+/// Reset the shortcut's auto-repeat latch, e.g. when hiding the palette so a
+/// missed WM_KEYUP can never jam the next press.
+pub fn rearm_shortcut() {
+    ARMED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "windows")]
+pub fn point_in_palette(x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let raw = PALETTE_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(HWND(raw as *mut core::ffi::c_void), &mut rect).is_ok() {
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn point_in_palette(_x: i32, _y: i32) -> bool {
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShortcutSpec {
@@ -42,10 +95,7 @@ fn parse_shortcut(accel: &str) -> Result<Option<ShortcutSpec>, String> {
     }
 
     if !key_seen {
-        return Err("Press a non-modifier key too, such as Alt+P.".into());
-    }
-    if !(spec.ctrl || spec.shift || spec.alt || spec.super_key) {
-        return Err("Use at least one modifier, such as Ctrl, Alt, Shift, or Super.".into());
+        return Err("Pick a non-modifier key, such as P or 1.".into());
     }
 
     Ok(Some(spec))
@@ -57,10 +107,14 @@ pub fn validate_shortcut(accel: &str) -> Result<(), String> {
 
 fn vk_code_for_key(raw: &str) -> Result<u16, String> {
     let key = raw.trim();
-    if key.len() == 1 {
-        let ch = key.chars().next().unwrap().to_ascii_uppercase();
-        if ch.is_ascii_alphabetic() || ch.is_ascii_digit() {
-            return Ok(ch as u16);
+    if key.chars().count() == 1 {
+        let ch = key.chars().next().unwrap();
+        let upper = ch.to_ascii_uppercase();
+        if upper.is_ascii_alphabetic() || upper.is_ascii_digit() {
+            return Ok(upper as u16);
+        }
+        if let Some(vk) = oem_vk_for_char(ch) {
+            return Ok(vk);
         }
     }
 
@@ -89,39 +143,115 @@ fn vk_code_for_key(raw: &str) -> Result<u16, String> {
         "ARROWDOWN" | "DOWN" => Ok(0x28),
         "INSERT" => Ok(0x2D),
         "DELETE" => Ok(0x2E),
-        _ => Err("Use a letter, number, function key, arrow key, or navigation key.".into()),
+        _ => Err(
+            "Use a letter, number, symbol, function key, arrow key, or navigation key.".into(),
+        ),
     }
 }
 
+/// Virtual-key code for a punctuation character such as '`' or '-'. On Windows
+/// this asks the active keyboard layout, so the physical key matches what the
+/// user actually pressed; the table below is the US-layout fallback.
+fn oem_vk_for_char(ch: char) -> Option<u16> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+        let mut buf = [0u16; 2];
+        if let [unit] = ch.encode_utf16(&mut buf) {
+            let scan = unsafe { VkKeyScanW(*unit) };
+            if scan != -1 {
+                return Some((scan as u16) & 0xFF);
+            }
+        }
+    }
+    Some(match ch {
+        '`' | '~' => 0xC0,
+        '-' | '_' => 0xBD,
+        '=' | '+' => 0xBB,
+        '[' | '{' => 0xDB,
+        ']' | '}' => 0xDD,
+        '\\' | '|' => 0xDC,
+        ';' | ':' => 0xBA,
+        '\'' | '"' => 0xDE,
+        ',' | '<' => 0xBC,
+        '.' | '>' => 0xBE,
+        '/' | '?' => 0xBF,
+        _ => return None,
+    })
+}
+
 #[cfg(target_os = "windows")]
-pub fn install_alt_click<F>(on_alt_click: F)
+pub fn install_alt_click<F, D>(on_alt_click: F, on_outside_press: D)
 where
     F: Fn(i32, i32) + Send + Sync + 'static,
+    D: Fn() + Send + Sync + 'static,
 {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, SetWindowsHookExW, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL,
-        WM_LBUTTONDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
     };
 
-    static CALLBACK: OnceLock<Box<dyn Fn(i32, i32) + Send + Sync>> = OnceLock::new();
-    let _ = CALLBACK.set(Box::new(on_alt_click));
+    static ON_ALT_CLICK: OnceLock<Box<dyn Fn(i32, i32) + Send + Sync>> = OnceLock::new();
+    static ON_OUTSIDE_PRESS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    static LBUTTON_LATCH: AtomicBool = AtomicBool::new(false);
+
+    let _ = ON_ALT_CLICK.set(Box::new(on_alt_click));
+    let _ = ON_OUTSIDE_PRESS.set(Box::new(on_outside_press));
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN {
-            if key_down(VK_MENU.0 as i32)
-                && !key_down(VK_CONTROL.0 as i32)
-                && !key_down(VK_SHIFT.0 as i32)
-                && !key_down(VK_LWIN.0 as i32)
-                && !key_down(VK_RWIN.0 as i32)
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            let info = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
+
+            if msg == WM_LBUTTONUP {
+                LBUTTON_LATCH.store(false, Ordering::Relaxed);
+            } else if msg == WM_LBUTTONDOWN
+                || msg == WM_RBUTTONDOWN
+                || msg == WM_MBUTTONDOWN
+                || msg == WM_XBUTTONDOWN
             {
-                let info = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
-                if let Some(cb) = CALLBACK.get() {
-                    cb(info.pt.x, info.pt.y);
+                if msg == WM_LBUTTONDOWN {
+                    LBUTTON_LATCH.store(true, Ordering::Relaxed);
+                }
+                let is_plain_alt_left = msg == WM_LBUTTONDOWN
+                    && key_down(VK_MENU.0 as i32)
+                    && !key_down(VK_CONTROL.0 as i32)
+                    && !key_down(VK_SHIFT.0 as i32)
+                    && !key_down(VK_LWIN.0 as i32)
+                    && !key_down(VK_RWIN.0 as i32);
+
+                if is_plain_alt_left {
+                    if let Some(cb) = ON_ALT_CLICK.get() {
+                        cb(info.pt.x, info.pt.y);
+                    }
+                } else if PALETTE_VISIBLE.load(Ordering::Relaxed)
+                    && !point_in_palette(info.pt.x, info.pt.y)
+                {
+                    if let Some(cb) = ON_OUTSIDE_PRESS.get() {
+                        cb();
+                    }
+                }
+            } else if msg == WM_MOUSEMOVE && PALETTE_VISIBLE.load(Ordering::Relaxed) {
+                // Handle Windows Ink pen strokes that synthesize button state on
+                // move before emitting WM_LBUTTONDOWN; drags started inside the
+                // palette already set LBUTTON_LATCH=true so rim drags never close it.
+                let down = key_down(VK_LBUTTON.0 as i32);
+                if down {
+                    if !LBUTTON_LATCH.swap(true, Ordering::Relaxed)
+                        && !key_down(VK_MENU.0 as i32)
+                        && !point_in_palette(info.pt.x, info.pt.y)
+                    {
+                        if let Some(cb) = ON_OUTSIDE_PRESS.get() {
+                            cb();
+                        }
+                    }
+                } else {
+                    LBUTTON_LATCH.store(false, Ordering::Relaxed);
                 }
             }
         }
@@ -143,16 +273,17 @@ where
 }
 
 #[cfg(target_os = "windows")]
-pub fn install_shortcut<G, F>(get_shortcut: G, on_shortcut: F)
+pub fn install_shortcut<G, F, E>(get_shortcut: G, on_shortcut: F, on_escape: E)
 where
     G: Fn() -> String + Send + Sync + 'static,
     F: Fn() + Send + Sync + 'static,
+    E: Fn() + Send + Sync + 'static,
 {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicU64;
     use std::sync::OnceLock;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
@@ -161,10 +292,23 @@ where
 
     static GET_SHORTCUT: OnceLock<Box<dyn Fn() -> String + Send + Sync>> = OnceLock::new();
     static CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-    static ARMED: AtomicBool = AtomicBool::new(true);
+    static ON_ESCAPE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    // ARMED drops on keydown and returns on keyup so auto-repeat fires once.
+    // If the keyup never reaches us, a keydown later than Windows' slowest
+    // repeat delay counts as a new press instead of leaving the shortcut jammed.
+    static LAST_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+    const REPEAT_WINDOW_MS: u64 = 1100;
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
 
     let _ = GET_SHORTCUT.set(Box::new(get_shortcut));
     let _ = CALLBACK.set(Box::new(on_shortcut));
+    let _ = ON_ESCAPE.set(Box::new(on_escape));
 
     fn current_spec() -> Option<ShortcutSpec> {
         let accel = GET_SHORTCUT.get()?();
@@ -183,18 +327,47 @@ where
         if code >= 0 {
             let msg = wparam.0 as u32;
             let info = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            let vk = info.vkCode as u16;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if crate::diag::enabled() {
+                crate::diag::log(format!(
+                    "hook raw msg={msg:#x} vk={vk:#x} flags={:#x}",
+                    info.flags.0
+                ));
+            }
+
+            // Escape closes the open palette and is swallowed so the app under
+            // it doesn't act on it too.
+            if vk == VK_ESCAPE.0 && PALETTE_VISIBLE.load(Ordering::Relaxed) {
+                if is_down {
+                    crate::diag::log("hook escape -> dismiss");
+                    if let Some(cb) = ON_ESCAPE.get() {
+                        cb();
+                    }
+                }
+                if is_down || is_up {
+                    return LRESULT(1);
+                }
+            }
+
             if let Some(spec) = current_spec() {
-                let vk = info.vkCode as u16;
-                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-                    && vk == spec.vk_code
-                    && modifiers_match(&spec)
-                {
-                    if ARMED.swap(false, Ordering::Relaxed) {
+                if is_down && vk == spec.vk_code && modifiers_match(&spec) {
+                    let now = now_ms();
+                    let prev = LAST_DOWN_MS.swap(now, Ordering::Relaxed);
+                    let was_armed = ARMED.swap(false, Ordering::Relaxed);
+                    let is_repeat = !was_armed && now.saturating_sub(prev) < REPEAT_WINDOW_MS;
+                    crate::diag::log(format!(
+                        "hook keydown vk={vk:#x} armed={was_armed} since_prev={}ms repeat={is_repeat}",
+                        now.saturating_sub(prev)
+                    ));
+                    if !is_repeat {
                         if let Some(cb) = CALLBACK.get() {
                             cb();
                         }
                     }
-                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk == spec.vk_code {
+                } else if is_up && vk == spec.vk_code {
+                    crate::diag::log(format!("hook keyup vk={vk:#x} -> armed"));
                     ARMED.store(true, Ordering::Relaxed);
                 }
             }
@@ -208,6 +381,7 @@ where
             eprintln!("[HOOK] SetWindowsHookExW for shortcut failed");
             return;
         }
+        crate::diag::log("keyboard hook installed");
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             // Pump messages; the hook fires via the OS.
@@ -224,19 +398,20 @@ fn key_down(vk: i32) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn install_alt_click<F>(_on_alt_click: F)
+pub fn install_alt_click<F, D>(_on_alt_click: F, _on_outside_press: D)
 where
     F: Fn(i32, i32) + Send + Sync + 'static,
+    D: Fn() + Send + Sync + 'static,
 {
-    // TODO: macOS CGEventTap equivalent for Phase 6.
     eprintln!("[HOOK] ALT+click hook not implemented on this platform yet.");
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn install_shortcut<G, F>(_get_shortcut: G, _on_shortcut: F)
+pub fn install_shortcut<G, F, E>(_get_shortcut: G, _on_shortcut: F, _on_escape: E)
 where
     G: Fn() -> String + Send + Sync + 'static,
     F: Fn() + Send + Sync + 'static,
+    E: Fn() + Send + Sync + 'static,
 {
     eprintln!("[HOOK] shortcut hook not implemented on this platform yet.");
 }
@@ -262,4 +437,30 @@ pub fn is_csp_foreground() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn is_csp_foreground() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_bare_single_keys_and_punctuation() {
+        let bare_backtick = parse_shortcut("`").expect("parse backtick").expect("some");
+        assert!(!bare_backtick.ctrl && !bare_backtick.alt && !bare_backtick.shift);
+        assert_eq!(bare_backtick.vk_code, 0xC0);
+
+        let bare_letter = parse_shortcut("p").expect("parse p").expect("some");
+        assert_eq!(bare_letter.vk_code, b'P' as u16);
+
+        let combo = parse_shortcut("Ctrl+Shift+F2").expect("parse combo").expect("some");
+        assert!(combo.ctrl && combo.shift && !combo.alt);
+        assert_eq!(combo.vk_code, 0x71);
+    }
+
+    #[test]
+    fn rejects_modifier_only_or_multiple_keys() {
+        assert!(parse_shortcut("Ctrl+Alt").is_err());
+        assert!(parse_shortcut("Ctrl+A+B").is_err());
+        assert_eq!(parse_shortcut("").unwrap(), None);
+    }
 }

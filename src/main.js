@@ -25,7 +25,14 @@ const wheelCanvas = document.getElementById("wheel");
 let wheel = createWheel(wheelCanvas, "oklch");
 const slider = new SliderRenderer(document.getElementById("slider"));
 const info = document.getElementById("info");
+const swatch = document.getElementById("swatch");
 const gamutBtn = document.getElementById("gamut-btn");
+
+// Opt-in trace (LUMA_DEBUG_LOG env var); see src-tauri/src/diag.rs.
+let debugTrace = false;
+const dlog = (msg) => {
+  if (debugTrace) invoke("debug_log", { msg }).catch(() => {});
+};
 
 let currentHex = "#808080";
 let currentL = 0.65;
@@ -42,6 +49,7 @@ const EDGE_GAP = 30;
 function setColor(hex, { sync = true, markerAt = null } = {}) {
   currentHex = hex;
   wheel.setCurrentColor(hex, markerAt);
+  if (swatch) swatch.style.background = hex;
   infoMode = { kind: "color" };
   updateInfoBar(info, hex, currentSlot, language);
   if (sync) {
@@ -108,12 +116,24 @@ function sendColorThrottled(hex) {
   if (performance.now() - lastCspSend >= 500) sendColorNow(hex);
 }
 
+// A pen reports pointermove far faster than the screen refreshes; coalesce
+// wheel redraws to one per animation frame while marker and slider update immediately.
+let wheelRenderQueued = false;
+function scheduleWheelRender() {
+  if (wheelRenderQueued) return;
+  wheelRenderQueued = true;
+  requestAnimationFrame(() => {
+    wheelRenderQueued = false;
+    renderWheel();
+  });
+}
+
 function setLightness(L) {
   currentL = L;
   const selectedPoint = wheel.getSelectedPoint();
   const hex = wheel.colorAtAxis(L);
   setColor(hex, { sync: false, markerAt: selectedPoint });
-  renderWheel();
+  scheduleWheelRender();
   slider.render(L);
   return hex;
 }
@@ -252,6 +272,9 @@ async function showPaletteAt(x, y, r, g, b, slot) {
   }
 
   await win.show();
+  await invoke("mark_palette_shown").catch((e) =>
+    console.warn("mark_palette_shown:", e),
+  );
 
   // Closed-loop check against the live visible WebView2 CSS viewport (catches
   // Windows Accessibility TextScaleFactor / custom DPR even on first show).
@@ -282,7 +305,7 @@ async function showPaletteAt(x, y, r, g, b, slot) {
     appliedSize = await applyVerifiedPhysicalSize(win, viewportCorrected);
   }
 
-  await win.setFocus();
+  dlog(`palette shown x=${pos.x} y=${pos.y} w=${appliedSize.width} h=${appliedSize.height}`);
 }
 
 async function preparePaletteWindow() {
@@ -356,6 +379,7 @@ function distanceToMonitor(monitor, x, y) {
 }
 
 async function bootstrap() {
+  debugTrace = await invoke("debug_enabled").catch(() => false);
   renderWheel();
   slider.render(currentL);
   setColor(currentHex, { sync: false });
@@ -373,6 +397,7 @@ async function bootstrap() {
   });
 
   listen("color-update", (evt) => {
+    if (wheelPtrId !== null || sliderPtrId !== null) return;
     const { r, g, b, slot } = evt.payload;
     if (slot != null) currentSlot = slot;
     const hex = rgbToHex(r / 255, g / 255, b / 255);
@@ -383,6 +408,10 @@ async function bootstrap() {
   listen("show-palette", (evt) => {
     const { x, y, r, g, b, slot } = evt.payload;
     showPaletteAt(x, y, r, g, b, slot);
+  });
+
+  listen("palette-hidden", () => {
+    dlog("palette-hidden");
   });
 
   listen("qr-scan-status", (evt) => {

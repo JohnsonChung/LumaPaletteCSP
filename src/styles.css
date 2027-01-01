@@ -26,8 +26,18 @@ body {
   min-width: 340px;
   min-height: 32px;
   padding: 4px 8px;
-  gap: 4px;
+  gap: 6px;
   line-height: 18px;
+}
+
+/* Current color, moved out of the wheel center so it never obscures grays. */
+#swatch {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+  background: #808080;
 }
 
 #info {
@@ -75,9 +85,23 @@ body {
   gap: 16px;
 }
 
+.wheel-stack {
+  position: relative;
+  flex: 0 0 auto;
+}
+
 #wheel, #slider {
   display: block;
   flex: 0 0 auto;
   touch-action: none;
   cursor: crosshair;
+}
+
+/* Marker layer over the WebGL wheel; pointer input goes to #wheel. */
+#wheel-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  pointer-events: none;
 }

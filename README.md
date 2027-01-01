@@ -1,40 +1,50 @@
-# Luma Palette CSP — 本版本修復說明 (v0.1.3 Custom Fix)
+# Luma Palette CSP — 本版本修復與功能強化說明 (v0.1.3 Custom Build)
 
-本分支為針對 Windows 多螢幕 / 自訂縮放環境下之介面裁切與 OKLCH 感知色盤色域遮罩行為的穩定修復版本（完整架構決策與根因分析請參閱 [`docs/adr/0001-palette-dpi-sizing-and-oklch-gamut-masking.md`](docs/adr/0001-palette-dpi-sizing-and-oklch-gamut-masking.md)）。
+本分支整合了 Windows 多螢幕 / 自訂縮放環境下之介面裁切修復、OKLCH 感知色盤預設色域遮罩，以及針對繪圖板日常使用的五大功能強化。完整架構決策紀錄請見：
+
+- [`docs/adr/0001-palette-dpi-sizing-and-oklch-gamut-masking.md`](docs/adr/0001-palette-dpi-sizing-and-oklch-gamut-masking.md)
+- [`docs/adr/0002-palette-enhancements-integration.md`](docs/adr/0002-palette-enhancements-integration.md)
 
 ---
 
-## 修復項目摘要
+## 本版本修復與新增功能
 
-### 1. 修正彈出式選色器右緣與底緣被裁切的問題
+### 1. 彈出式選色器跨 DPI 與輔助縮放防裁切（ADR-0001）
+- 固定 `.topbar`（`min-height: 32px`）與 `#gamut-btn`（`height: 24px`）盒模型高度，將安全基準尺寸上調至 `340 × 324`。
+- 啟動時重設並鎖定調色盤 WebView2 縮放倍率為 `1.0`（`win.set_zoom(1.0)` + `zoomHotkeysEnabled: false` + `touch-action: none`）。
+- 喚出時先 `setPosition` 移至目標螢幕，再結合 Win32 `scaleFactor` 與 WebView2 實測倍率（含 Windows 11「協助工具 → 文字大小 110%」等情境）套用 `PhysicalSize`，並在顯示後執行即時 CSS 可視區（`window.innerWidth` / `window.innerHeight`）閉迴路補償。
 
-- **穩定頂部列與安全基準尺寸**
-  - 於 [`src/styles.css`](src/styles.css) 固定 `.topbar`（`min-height: 32px`）與 `#gamut-btn`（`height: 24px`）盒模型高度，消除 `⚠` 符號字體與繁體中文字體回退造成的行高差異，並調整 `.container` 對稱內距與底部留白。
-  - 將 [`src/palette-layout.js`](src/palette-layout.js) 的 `MIN_PALETTE_H` 與 [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) 中 `main` 視窗初始高度由 `310` 同步上調至 `324`。
-- **重設並鎖定調色盤 WebView2 頁面縮放為 `1.0`**
-  - 於 [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) 啟動時對 `main` 視窗執行 `win.set_zoom(1.0)`，自動清除 WebView2 設定檔（`EBWebView`）中可能殘留的非 `1.0` 縮放倍率。
-  - 於 [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) 顯式設定 `"zoomHotkeysEnabled": false`，並在前端加入 `touch-action: none` 與攔截 `Ctrl + 滾輪` 縮放手勢，避免繪圖操作時誤觸放大。
-- **跨螢幕 DPI 定位順序與 WebView2 CSS 可視區閉迴路補償**
-  - 重構 [`src/main.js`](src/main.js) 的 `showPaletteAt()`：移除隱藏視窗下的 `requestAnimationFrame` 等待，改為先執行 `setPosition` 移至目標螢幕取得正確 DPI，再結合 Win32 `scaleFactor` 與 WebView2 實測倍率（`window.devicePixelRatio` / `innerSize` 對 `window.innerWidth` 比值，涵蓋 Windows 11「協助工具 → 文字大小」如 `110%` 等情境）計算並套用 `PhysicalSize`。
-  - 在 `win.innerSize()` 與 `win.show()` 後加入即時 CSS 可視區（`window.innerWidth` / `window.innerHeight`）短少補償與邊界重夾限，確保右上角 `⚠` 按鈕、右側明度滑桿與色輪底部完整顯示。
+### 2. OKLCH (perceptual) / Lab 預設 sRGB 色域遮罩與持久化（ADR-0001）
+- `OklchWheel` 與 `LabWheel` 預設開啟 sRGB 色域遮罩（`gamutWarning = true`），自動以深灰遮蔽超出 sRGB 色域的不合理區域。
+- 於 `Settings` 新增向下相容欄位 `gamut_warning: bool`（預設 `true`），右上角 `⚠` 切換狀態會寫入 `settings.json` 永久記憶。
 
-### 2. 修正 OKLCH (perceptual) / Lab 預設色域遮罩與設定持久化
+### 3. 支援「無修飾鍵」單鍵快捷鍵與獨立啟用開關（ADR-0002）
+- 允許設定單一按鍵（例如單按 `` ` `` 鍵）直接喚出調色盤，標點符號鍵透過 Win32 `VkKeyScanW` 依當前鍵盤配置解析。
+- 設定視窗改為「修飾鍵下拉選單（含 `無 / None`）＋點擊錄製按鍵框」，並新增獨立 `hotkey_enabled` 開關（暫時停用快捷鍵時保留已錄製按鍵）。
 
-- **預設啟用 sRGB 色域遮罩**
-  - 將 [`src/wheel.js`](src/wheel.js) 的 `OklchWheel`、`LabWheel` 與 [`src/main.js`](src/main.js) 的 `gamutWarning` 預設值改為 `true`，開箱即遮蔽超出 sRGB 色域的不合理區域，不再以 `gamutClamp` 邊界色填滿整圈色輪。
-- **色域遮罩狀態持久化**
-  - 於 [`src-tauri/src/settings.rs`](src-tauri/src/settings.rs) 的 `Settings` 新增向下相容欄位 `#[serde(default = "always_true")] pub gamut_warning: bool`（舊版 `settings.json` 升級後自動預設啟用），並新增 `set_gamut_warning` Tauri 指令，使右上角 `⚠` 切換狀態可寫入 `settings.json` 永久保存。
+### 4. 修正快捷鍵漏鍵卡死、`Esc` 關閉、無遮罩外部點擊收起與選用診斷日誌（ADR-0002）
+- 喚出時改以 `SWP_NOACTIVATE` 置頂、不強制呼叫 `setFocus()` 搶焦點，搭配 `1100ms` 防卡鍵機制，徹底解決按住快捷鍵時漏失 `WM_KEYUP` 導致「每按兩次漏一次」的問題；非 `ALT` 吸色喚出路徑改為 `0ms` 即時彈出。
+- 調色盤開啟時支援按 `Esc` 立即關閉（攔截該次 `Esc` 不影響 CSP）。
+- 不使用全螢幕遮罩視窗（保留點擊畫布外第一筆直接落筆作畫的手感），由低階滑鼠 Hook 偵測按下起點位於調色盤視窗外時自動收起調色盤（在色輪內按住往邊界外拖曳極限彩度不會誤關）。
+- 支援設定環境變數 `LUMA_DEBUG_LOG=<檔案路徑>` 輸出毫秒級事件診斷日誌。
+
+### 5. WebGL GPU 色盤渲染、頂部列色塊（Top-bar Swatch）與細化選色環（ADR-0002）
+- 新增 [`src/wheel-gl.js`](src/wheel-gl.js)，四種色盤（OKLCH / HSV / HSL / Lab）皆由 WebGL Fragment Shader 以裝置實體像素解析度（DPR）於 GPU 即時繪製（拉動明度滑桿延遲 `< 1ms`，無 WebGL 環境自動退回 CPU 渲染器），滑桿亦同步支援高解析度背板。
+- 移除色輪正中央的目前顏色圓點，改為頂部列左側 `#swatch` 色塊，不再遮擋中心低彩度區域；選色標記改為 `1px` 細白環搭配微暗外暈。
+
+### 6. CSP Companion 協定 HLS 色環相容與開啟期間 `250ms` 即時同步（ADR-0002）
+- 支援解析 CSP 在三角形 `HLS` 色環模式下回傳的 `HLSColorMain/Sub*` 欄位與差異式封包合併，修正 HLS 模式下讀出黑色的問題。
+- 調色盤顯示期間每 `250ms` 增量輪詢 CSP 顏色（自身寫入後退避 `700ms` 並過濾 `±2` 量化誤差），在 CSP 端改色或切換主/副色時即時同步更新。
 
 ---
 
 ## 測試與驗證
 
-- 前端單元測試（`npm test`：[`tests/palette-layout.test.mjs`](tests/palette-layout.test.mjs)、[`tests/wheel-axis.test.mjs`](tests/wheel-axis.test.mjs)）：**14 / 14 通過**
-- Rust 單元測試（`cargo test --manifest-path src-tauri/Cargo.toml`）：**13 / 13 通過**
-- Windows 實機 `.exe` 介面與跨縮放倍率驗證通過
+- 前端單元測試（`npm test`）：**14 / 14 通過**
+- Rust 單元測試（`cargo test --manifest-path src-tauri/Cargo.toml`）：**18 / 18 通過**
 
 ---
 
 ## 授權與來源聲明 (License & Attribution)
 
-本修改版本依據 [GNU General Public License v3.0 or later](LICENSE) 釋出（修改日期：2026-12-30），上游專案與原始著作權聲明請見 [`NOTICE`](NOTICE)。
+本修改版本依據 [GNU General Public License v3.0 or later](LICENSE) 釋出（修改日期：2027-01-01），上游專案與原始著作權聲明請見 [`NOTICE`](NOTICE)。

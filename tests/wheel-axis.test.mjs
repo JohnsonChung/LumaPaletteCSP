@@ -8,13 +8,16 @@ function fakeContext() {
   return {
     arc() {},
     beginPath() {},
+    clearRect() {},
     createImageData(width, height) {
       return { width, height, data: new Uint8ClampedArray(width * height * 4) };
     },
     fill() {},
+    fillRect() {},
     lineTo() {},
     moveTo() {},
     putImageData() {},
+    setTransform() {},
     stroke() {},
   };
 }

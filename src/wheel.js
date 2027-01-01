@@ -8,6 +8,7 @@ import {
 } from "./oklch.js";
 import { hsv2rgb, rgb2hsv, hsl2rgb, rgb2hsl } from "./color-models.js";
 import { lab2rgb, lab2rgbRaw, rgb2lab } from "./lab.js";
+import { createGlSurface } from "./wheel-gl.js";
 
 export const WHEEL_RADIUS = 140;
 
@@ -49,11 +50,6 @@ function selectedPointArray(point) {
   return [point.x, point.y];
 }
 
-function setupCanvas(canvas) {
-  canvas.width = WHEEL_RADIUS * 2;
-  canvas.height = WHEEL_RADIUS * 2;
-}
-
 // Compute (dx, dy, dist, angleDeg) for pixel (x,y) once.
 function polar(x, y) {
   const dx = x - WHEEL_RADIUS;
@@ -63,7 +59,6 @@ function polar(x, y) {
   return [dx, dy, dist, angle];
 }
 
-// Write an RGBA pixel into an ImageData.data array.
 function putPx(d, i, r, g, b) {
   d[i] = Math.max(0, Math.min(255, Math.round(r * 255)));
   d[i + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
@@ -78,37 +73,11 @@ function putBg(d, i) {
   d[i + 3] = 255;
 }
 
-// Draw center dot + marker for a wheel. `marker` is either
-// { distPx, screenAngleRad } (derived from the current color) or
-// { x, y } (explicit pixel coords, used during drag so the marker tracks the
-// cursor exactly — matters for OKLCH where gamut-clamp shrinks chroma and the
-// derived position drifts inward from the rim).
-function drawOverlay(ctx, currentHex, marker) {
-  const cx = WHEEL_RADIUS;
-  const cy = WHEEL_RADIUS;
-
-  ctx.beginPath();
-  ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-  ctx.fillStyle = currentHex;
-  ctx.fill();
-  ctx.strokeStyle = "#fff";
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  if (!marker) return;
-  let mx, my;
-  if (marker.x != null) {
-    mx = marker.x;
-    my = marker.y;
-  } else {
-    mx = cx + marker.distPx * Math.cos(marker.screenAngleRad);
-    my = cy - marker.distPx * Math.sin(marker.screenAngleRad);
+function createImageBuffer(ctx, size) {
+  if (ctx && typeof ctx.createImageData === "function") {
+    return ctx.createImageData(size, size);
   }
-  ctx.beginPath();
-  ctx.arc(mx, my, 4, 0, Math.PI * 2);
-  ctx.strokeStyle = "#fff";
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  return new ImageData(size, size);
 }
 
 function labAtPoint(x, y) {
@@ -127,19 +96,31 @@ function pointForLab(a, b) {
   };
 }
 
-function createImageBuffer(ctx, size) {
-  if (ctx && typeof ctx.createImageData === "function") {
-    return ctx.createImageData(size, size);
-  }
-  return new ImageData(size, size);
-}
+// -------- CPU fallback surface (headless tests & WebGL-disabled policies) --------
 
-// -------- OKLCH wheel --------
-
-function renderOklchImage(L, gamutWarning = true, ctx = null) {
+function renderCpuImage(type, { L, gamutWarning = true }, ctx) {
   const size = WHEEL_RADIUS * 2;
   const img = createImageBuffer(ctx, size);
   const d = img.data;
+
+  if (type === "lab") {
+    const labL = L * 100;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const i = (y * size + x) * 4;
+        const [a, b] = labAtPoint(x, y);
+        const raw = lab2rgbRaw(labL, a, b);
+        const fits = raw.every((v) => v >= -0.002 && v <= 1.002);
+        if (!fits && gamutWarning) {
+          d[i] = 78; d[i + 1] = 78; d[i + 2] = 82; d[i + 3] = 255;
+          continue;
+        }
+        const [r, g, bl] = fits ? raw : lab2rgb(labL, a, b);
+        putPx(d, i, r, g, bl);
+      }
+    }
+    return img;
+  }
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -149,47 +130,124 @@ function renderOklchImage(L, gamutWarning = true, ctx = null) {
         putBg(d, i);
         continue;
       }
-      const hue = ((150 - angle) % 360 + 360) % 360;
-      const chroma = (dist / WHEEL_RADIUS) * MAX_CHROMA;
-      const [r0, g0, b0] = oklch2rgb(L, chroma, hue);
-      const fits =
-        r0 >= -0.002 && r0 <= 1.002 &&
-        g0 >= -0.002 && g0 <= 1.002 &&
-        b0 >= -0.002 && b0 <= 1.002;
-      if (!fits && gamutWarning) {
-        d[i] = 80; d[i + 1] = 80; d[i + 2] = 82; d[i + 3] = 255;
-        continue;
+      if (type === "hsv") {
+        const hue = screenAngleDegToHue360(angle) / 360;
+        const sat = dist / WHEEL_RADIUS;
+        putPx(d, i, ...hsv2rgb(hue, sat, L));
+      } else if (type === "hsl") {
+        const hue = screenAngleDegToHue360(angle) / 360;
+        const sat = dist / WHEEL_RADIUS;
+        putPx(d, i, ...hsl2rgb(hue, sat, L));
+      } else {
+        const hue = ((150 - angle) % 360 + 360) % 360;
+        const chroma = (dist / WHEEL_RADIUS) * MAX_CHROMA;
+        const [r0, g0, b0] = oklch2rgb(L, chroma, hue);
+        const fits =
+          r0 >= -0.002 && r0 <= 1.002 &&
+          g0 >= -0.002 && g0 <= 1.002 &&
+          b0 >= -0.002 && b0 <= 1.002;
+        if (!fits && gamutWarning) {
+          d[i] = 80; d[i + 1] = 80; d[i + 2] = 82; d[i + 3] = 255;
+          continue;
+        }
+        const [r, g, b] = fits ? [r0, g0, b0] : gamutClamp(L, chroma, hue);
+        putPx(d, i, r, g, b);
       }
-      let r, g, b;
-      if (fits) { r = r0; g = g0; b = b0; }
-      else [r, g, b] = gamutClamp(L, chroma, hue);
-      putPx(d, i, r, g, b);
     }
   }
   return img;
 }
 
+class CpuSurface {
+  constructor(canvas) {
+    const size = WHEEL_RADIUS * 2;
+    canvas.width = size;
+    canvas.height = size;
+    if (canvas.style) {
+      canvas.style.width = `${size}px`;
+      canvas.style.height = `${size}px`;
+    }
+    this.ctx = canvas.getContext("2d");
+    this.cachedImage = null;
+  }
+  renderImage(type, params) {
+    this.cachedImage = renderCpuImage(type, params, this.ctx);
+  }
+  draw(paint) {
+    if (this.cachedImage) this.ctx.putImageData(this.cachedImage, 0, 0);
+    paint(this.ctx);
+  }
+  clearImage() {
+    this.cachedImage = null;
+  }
+}
+
+// One surface per canvas element, reused across wheel-type swaps so shader
+// programs compile once.
+const surfaces = new WeakMap();
+function surfaceFor(canvas) {
+  let surface = surfaces.get(canvas);
+  if (!surface) {
+    surface = createGlSurface(canvas, WHEEL_RADIUS * 2) || new CpuSurface(canvas);
+    surfaces.set(canvas, surface);
+  }
+  surface.clearImage();
+  return surface;
+}
+
+// Draw the selection marker ring for a wheel (current color itself is shown as
+// the swatch in the top bar so it doesn't obscure low-chroma colors at center).
+function drawOverlay(ctx, marker) {
+  if (!marker) return;
+  const cx = WHEEL_RADIUS;
+  const cy = WHEEL_RADIUS;
+  let mx, my;
+  if (marker.x != null) {
+    mx = marker.x;
+    my = marker.y;
+  } else {
+    mx = cx + marker.distPx * Math.cos(marker.screenAngleRad);
+    my = cy - marker.distPx * Math.sin(marker.screenAngleRad);
+  }
+  // Thin white ring with a faint dark halo so it reads on light colors too.
+  ctx.beginPath();
+  ctx.arc(mx, my, 4.5, 0, Math.PI * 2);
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.45)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(mx, my, 4, 0, Math.PI * 2);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+// -------- OKLCH wheel --------
+
 class OklchWheel {
   constructor(canvas) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
-    setupCanvas(canvas);
-    this.cachedImage = null;
+    this.surface = surfaceFor(canvas);
     this.currentL = 0.65;
     this.gamutWarning = true;
     this.currentHex = "#808080";
     this.selectedPoint = this._pointForHex(this.currentHex);
+    this._rendered = false;
+  }
+  get cachedImage() {
+    return this.surface.cachedImage || null;
   }
   render(L) {
     this.currentL = L;
-    this.cachedImage = renderOklchImage(L, this.gamutWarning, this.ctx);
+    this.surface.renderImage("oklch", { L, gamutWarning: this.gamutWarning });
+    this._rendered = true;
     this._draw();
   }
   setGamutWarning(on, rerender = true) {
     const next = Boolean(on);
     const changed = this.gamutWarning !== next;
     this.gamutWarning = next;
-    if (rerender && (changed || !this.cachedImage)) this.render(this.currentL);
+    if (rerender && (changed || !this._rendered)) this.render(this.currentL);
   }
   setCurrentColor(hex, markerAt) {
     this.currentHex = hex;
@@ -214,8 +272,7 @@ class OklchWheel {
     return rgbToHex(...gamutClamp(clamp01(L), chroma, hue));
   }
   _draw() {
-    if (this.cachedImage) this.ctx.putImageData(this.cachedImage, 0, 0);
-    drawOverlay(this.ctx, this.currentHex, this.selectedPoint);
+    this.surface.draw((ctx) => drawOverlay(ctx, this.selectedPoint));
   }
   pickAt(x, y) {
     const [, , dist, angle] = polar(x, y);
@@ -231,37 +288,20 @@ class OklchWheel {
 
 // -------- HSV wheel (angle=hue, radial=saturation, L=value) --------
 
-function renderHsvImage(V) {
-  const size = WHEEL_RADIUS * 2;
-  const img = new ImageData(size, size);
-  const d = img.data;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const i = (y * size + x) * 4;
-      const [, , dist, angle] = polar(x, y);
-      if (dist > WHEEL_RADIUS - 1) { putBg(d, i); continue; }
-      const hue = screenAngleDegToHue360(angle) / 360;
-      const sat = dist / WHEEL_RADIUS;
-      const [r, g, b] = hsv2rgb(hue, sat, V);
-      putPx(d, i, r, g, b);
-    }
-  }
-  return img;
-}
-
 class HsvWheel {
   constructor(canvas) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
-    setupCanvas(canvas);
-    this.cachedImage = null;
+    this.surface = surfaceFor(canvas);
     this.currentL = 1.0; // "L" = V for HSV
     this.currentHex = "#ffffff";
     this.selectedPoint = this._pointForHex(this.currentHex);
   }
+  get cachedImage() {
+    return this.surface.cachedImage || null;
+  }
   render(L) {
     this.currentL = L;
-    this.cachedImage = renderHsvImage(L);
+    this.surface.renderImage("hsv", { L });
     this._draw();
   }
   setGamutWarning(_on) {}
@@ -285,8 +325,7 @@ class HsvWheel {
     return rgbToHex(...hsv2rgb(hue, saturation, clamp01(V)));
   }
   _draw() {
-    if (this.cachedImage) this.ctx.putImageData(this.cachedImage, 0, 0);
-    drawOverlay(this.ctx, this.currentHex, this.selectedPoint);
+    this.surface.draw((ctx) => drawOverlay(ctx, this.selectedPoint));
   }
   pickAt(x, y) {
     const [, , dist, angle] = polar(x, y);
@@ -302,37 +341,20 @@ class HsvWheel {
 
 // -------- HSL wheel (angle=hue, radial=saturation, L=lightness) --------
 
-function renderHslImage(L) {
-  const size = WHEEL_RADIUS * 2;
-  const img = new ImageData(size, size);
-  const d = img.data;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const i = (y * size + x) * 4;
-      const [, , dist, angle] = polar(x, y);
-      if (dist > WHEEL_RADIUS - 1) { putBg(d, i); continue; }
-      const hue = screenAngleDegToHue360(angle) / 360;
-      const sat = dist / WHEEL_RADIUS;
-      const [r, g, b] = hsl2rgb(hue, sat, L);
-      putPx(d, i, r, g, b);
-    }
-  }
-  return img;
-}
-
 class HslWheel {
   constructor(canvas) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
-    setupCanvas(canvas);
-    this.cachedImage = null;
+    this.surface = surfaceFor(canvas);
     this.currentL = 0.5;
     this.currentHex = "#808080";
     this.selectedPoint = this._pointForHex(this.currentHex);
   }
+  get cachedImage() {
+    return this.surface.cachedImage || null;
+  }
   render(L) {
     this.currentL = L;
-    this.cachedImage = renderHslImage(L);
+    this.surface.renderImage("hsl", { L });
     this._draw();
   }
   setGamutWarning(_on) {}
@@ -356,8 +378,7 @@ class HslWheel {
     return rgbToHex(...hsl2rgb(hue, saturation, clamp01(L)));
   }
   _draw() {
-    if (this.cachedImage) this.ctx.putImageData(this.cachedImage, 0, 0);
-    drawOverlay(this.ctx, this.currentHex, this.selectedPoint);
+    this.surface.draw((ctx) => drawOverlay(ctx, this.selectedPoint));
   }
   pickAt(x, y) {
     const [, , dist, angle] = polar(x, y);
@@ -373,49 +394,30 @@ class HslWheel {
 
 // -------- Photoshop-style Lab wheel (x=a, y=b, slider/current color=L) --------
 
-function renderLabImage(L, gamutWarning = true, ctx = null) {
-  const size = WHEEL_RADIUS * 2;
-  const img = createImageBuffer(ctx, size);
-  const d = img.data;
-  const labL = L * 100;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const i = (y * size + x) * 4;
-      const [a, b] = labAtPoint(x, y);
-      const raw = lab2rgbRaw(labL, a, b);
-      const fits = raw.every((v) => v >= -0.002 && v <= 1.002);
-      if (!fits && gamutWarning) {
-        d[i] = 78; d[i + 1] = 78; d[i + 2] = 82; d[i + 3] = 255;
-        continue;
-      }
-      const [r, g, bl] = fits ? raw : lab2rgb(labL, a, b);
-      putPx(d, i, r, g, bl);
-    }
-  }
-  return img;
-}
-
 class LabWheel {
   constructor(canvas) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
-    setupCanvas(canvas);
-    this.cachedImage = null;
+    this.surface = surfaceFor(canvas);
     this.currentL = 0.5;
     this.gamutWarning = true;
     this.currentHex = "#808080";
     this.selectedPoint = this._pointForHex(this.currentHex);
+    this._rendered = false;
+  }
+  get cachedImage() {
+    return this.surface.cachedImage || null;
   }
   render(L) {
     this.currentL = L;
-    this.cachedImage = renderLabImage(L, this.gamutWarning, this.ctx);
+    this.surface.renderImage("lab", { L, gamutWarning: this.gamutWarning });
+    this._rendered = true;
     this._draw();
   }
   setGamutWarning(on, rerender = true) {
     const next = Boolean(on);
     const changed = this.gamutWarning !== next;
     this.gamutWarning = next;
-    if (rerender && (changed || !this.cachedImage)) this.render(this.currentL);
+    if (rerender && (changed || !this._rendered)) this.render(this.currentL);
   }
   setCurrentColor(hex, markerAt) {
     this.currentHex = hex;
@@ -435,8 +437,7 @@ class LabWheel {
     return rgbToHex(...lab2rgb(clamp01(L) * 100, a, b));
   }
   _draw() {
-    if (this.cachedImage) this.ctx.putImageData(this.cachedImage, 0, 0);
-    drawOverlay(this.ctx, this.currentHex, this.selectedPoint);
+    this.surface.draw((ctx) => drawOverlay(ctx, this.selectedPoint));
   }
   pickAt(x, y) {
     const size = WHEEL_RADIUS * 2;
