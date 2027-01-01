@@ -79,6 +79,70 @@ pub fn get_app_snapshot(state: State<'_, AppState>) -> AppSnapshot {
     }
 }
 
+/// Hide the palette idempotently, re-arm the shortcut latch, and notify the frontend.
+pub fn hide_palette(app: &AppHandle, reason: &str) {
+    let was_tracked = input_hook::take_palette_visible();
+    input_hook::rearm_shortcut();
+    let mut was_window_visible = false;
+    if let Some(win) = app.get_webview_window("main") {
+        was_window_visible = win.is_visible().unwrap_or(false);
+        if was_window_visible || was_tracked {
+            let _ = win.hide();
+        }
+    }
+    if was_tracked || was_window_visible {
+        crate::diag::log(format!("hide_palette ({reason})"));
+        let _ = app.emit("palette-hidden", ());
+    }
+}
+
+#[tauri::command]
+pub fn dismiss_palette(app: AppHandle) {
+    hide_palette(&app, "dismiss");
+}
+
+/// Called by the frontend right as the palette is shown without stealing focus.
+/// Records visibility for Escape / outside-click hooks and color polling, and
+/// raises the window to the top of the topmost band with SWP_NOACTIVATE.
+#[tauri::command]
+pub fn mark_palette_shown(app: AppHandle) {
+    let _ = &app;
+    crate::diag::log("mark_palette_shown");
+    input_hook::set_palette_visible(true);
+    #[cfg(target_os = "windows")]
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(raw_hwnd) = win.hwnd() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            };
+            input_hook::set_palette_hwnd(raw_hwnd.0 as isize);
+            let palette = HWND(raw_hwnd.0 as *mut core::ffi::c_void);
+            unsafe {
+                let _ = SetWindowPos(
+                    palette,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn debug_enabled() -> bool {
+    crate::diag::enabled()
+}
+
+#[tauri::command]
+pub fn debug_log(msg: String) {
+    crate::diag::log(format!("js {msg}"));
+}
+
 pub fn show_status_settings(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.show();
@@ -120,7 +184,7 @@ pub struct ColorUpdate {
     pub slot: u8,
 }
 
-fn emit_color(app: &AppHandle, rgb: (u8, u8, u8), slot: u8) {
+pub fn emit_color(app: &AppHandle, rgb: (u8, u8, u8), slot: u8) {
     let _ = app.emit(
         "color-update",
         ColorUpdate {
@@ -291,26 +355,28 @@ pub struct ShowPalettePayload {
     pub slot: Option<u8>,
 }
 
+/// How long to wait after an ALT+click before sampling, so CSP's built-in
+/// eyedropper has committed the new brush color. Only the ALT+click path needs
+/// this; every other trigger passes 0 so the palette opens immediately.
+pub const ALT_PICK_SETTLE_MS: u64 = 180;
+
 /// Sample current CSP color, then tell the frontend to show the palette at (x, y).
-/// Called by the ALT+click hook and the tray left-click.
-///
-/// Sampling runs on a background thread with a short delay so CSP's built-in
-/// ALT+click eyedropper has time to commit the new brush color before we read
-/// it. We only emit `show-palette` after the sample lands — this way the
-/// frontend positions the marker for the correct color *before* the window
-/// appears, avoiding the visible "jump" of the marker circle.
-pub fn sample_and_show(app: &AppHandle, x: i32, y: i32) {
+pub fn sample_and_show(app: &AppHandle, x: i32, y: i32, delay_ms: u64) {
     if RESTRICT_TO_CSP.load(Ordering::Relaxed) && !input_hook::is_csp_foreground() {
+        crate::diag::log("sample_and_show blocked: CSP not foreground");
         return;
     }
+    crate::diag::log(format!("sample_and_show x={x} y={y} delay={delay_ms}"));
 
-    sample_and_show_unrestricted(app, x, y);
+    sample_and_show_unrestricted(app, x, y, delay_ms);
 }
 
-fn sample_and_show_unrestricted(app: &AppHandle, x: i32, y: i32) {
+fn sample_and_show_unrestricted(app: &AppHandle, x: i32, y: i32, delay_ms: u64) {
     let app_bg = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(180));
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
         let state: State<'_, AppState> = app_bg.state();
         let (rgb, slot_idx) = {
             let mut slot = state.csp.lock().unwrap();
@@ -319,6 +385,7 @@ fn sample_and_show_unrestricted(app: &AppHandle, x: i32, y: i32) {
                 None => (None, None),
             }
         };
+        crate::diag::log("emit show-palette");
         let _ = app_bg.emit(
             "show-palette",
             ShowPalettePayload {
@@ -334,17 +401,23 @@ fn sample_and_show_unrestricted(app: &AppHandle, x: i32, y: i32) {
 }
 
 pub fn sample_after_alt_pick(app: &AppHandle, x: i32, y: i32) {
-    let state: State<'_, AppState> = app.state();
-    if !state.settings.get().show_after_alt_pick {
+    if input_hook::palette_visible() && input_hook::point_in_palette(x, y) {
         return;
     }
-    sample_and_show(app, x, y);
+    let state: State<'_, AppState> = app.state();
+    if !state.settings.get().show_after_alt_pick {
+        if input_hook::palette_visible() {
+            hide_palette(app, "alt-pick-outside");
+        }
+        return;
+    }
+    sample_and_show(app, x, y, ALT_PICK_SETTLE_MS);
 }
 
 #[tauri::command]
 pub fn show_palette_at_cursor(app: AppHandle) {
     let (x, y) = get_cursor_pos();
-    sample_and_show_unrestricted(&app, x, y);
+    sample_and_show_unrestricted(&app, x, y, 0);
 }
 
 #[tauri::command]
@@ -394,6 +467,13 @@ pub fn set_palette_offset(app: AppHandle, state: State<'_, AppState>, offset: St
 }
 
 #[tauri::command]
+pub fn set_gamut_warning(app: AppHandle, state: State<'_, AppState>, enabled: bool) {
+    state.settings.update(|s| s.gamut_warning = enabled);
+    let _ = app.emit("gamut-warning-changed", enabled);
+    let _ = app.emit("settings-changed", state.settings.get());
+}
+
+#[tauri::command]
 pub fn set_global_hotkey(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -402,14 +482,24 @@ pub fn set_global_hotkey(
     input_hook::validate_shortcut(&hotkey)?;
     let prev = state.settings.get().global_hotkey;
     if prev == hotkey {
-        let _ = app.emit("global-hotkey-changed", hotkey);
+        let active = state.settings.get().active_hotkey();
+        let _ = app.emit("global-hotkey-changed", active);
         return Ok(());
     }
 
     state.settings.update(|s| s.global_hotkey = hotkey.clone());
-    let _ = app.emit("global-hotkey-changed", hotkey);
-    let _ = app.emit("settings-changed", state.settings.get());
+    let updated = state.settings.get();
+    let _ = app.emit("global-hotkey-changed", updated.active_hotkey());
+    let _ = app.emit("settings-changed", updated);
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_hotkey_enabled(app: AppHandle, state: State<'_, AppState>, enabled: bool) {
+    state.settings.update(|s| s.hotkey_enabled = enabled);
+    let settings = state.settings.get();
+    let _ = app.emit("global-hotkey-changed", settings.active_hotkey());
+    let _ = app.emit("settings-changed", settings);
 }
 
 fn emit_scan_status(app: &AppHandle, scanning: bool, message: Option<&str>) {

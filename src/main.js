@@ -2,18 +2,37 @@ import { createWheel, WHEEL_RADIUS } from "./wheel.js";
 import { SliderRenderer } from "./slider.js";
 import { updateInfoBar } from "./ui.js";
 import { hexToRgb, rgbToHex } from "./oklch.js";
-import { measurePaletteLogicalSize } from "./palette-layout.js";
+import {
+  measurePaletteLogicalSize,
+  computeEffectivePhysicalScale,
+  toPhysicalPaletteSize,
+  compensateOuterPhysicalSize,
+  computeViewportShortfallPhysicalSize,
+  computePalettePlacement,
+} from "./palette-layout.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const { getCurrentWindow, LogicalSize, PhysicalPosition } = window.__TAURI__.window;
-const { availableMonitors } = window.__TAURI__.window;
+const {
+  getCurrentWindow,
+  LogicalSize,
+  PhysicalSize,
+  PhysicalPosition,
+  availableMonitors,
+} = window.__TAURI__.window;
 
 const wheelCanvas = document.getElementById("wheel");
 let wheel = createWheel(wheelCanvas, "oklch");
 const slider = new SliderRenderer(document.getElementById("slider"));
 const info = document.getElementById("info");
+const swatch = document.getElementById("swatch");
 const gamutBtn = document.getElementById("gamut-btn");
+
+// Opt-in trace (LUMA_DEBUG_LOG env var); see src-tauri/src/diag.rs.
+let debugTrace = false;
+const dlog = (msg) => {
+  if (debugTrace) invoke("debug_log", { msg }).catch(() => {});
+};
 
 let currentHex = "#808080";
 let currentL = 0.65;
@@ -23,13 +42,14 @@ let paletteOffset = "bottom-right";
 let language = "en";
 let currentSlot = 0; // 0 = main, 1 = sub
 let infoMode = { kind: "status", key: "waitingCsp" };
-let gamutWarning = false;
+let gamutWarning = true;
 
 const EDGE_GAP = 30;
 
 function setColor(hex, { sync = true, markerAt = null } = {}) {
   currentHex = hex;
   wheel.setCurrentColor(hex, markerAt);
+  if (swatch) swatch.style.background = hex;
   infoMode = { kind: "color" };
   updateInfoBar(info, hex, currentSlot, language);
   if (sync) {
@@ -96,14 +116,84 @@ function sendColorThrottled(hex) {
   if (performance.now() - lastCspSend >= 500) sendColorNow(hex);
 }
 
+// A pen reports pointermove far faster than the screen refreshes; coalesce
+// wheel redraws to one per animation frame while marker and slider update immediately.
+let wheelRenderQueued = false;
+function scheduleWheelRender() {
+  if (wheelRenderQueued) return;
+  wheelRenderQueued = true;
+  requestAnimationFrame(() => {
+    wheelRenderQueued = false;
+    renderWheel();
+  });
+}
+
 function setLightness(L) {
   currentL = L;
   const selectedPoint = wheel.getSelectedPoint();
   const hex = wheel.colorAtAxis(L);
   setColor(hex, { sync: false, markerAt: selectedPoint });
-  renderWheel();
+  scheduleWheelRender();
   slider.render(L);
   return hex;
+}
+
+function makePhysicalSize(width, height) {
+  if (typeof PhysicalSize === "function") {
+    return new PhysicalSize(width, height);
+  }
+  return new LogicalSize(width, height).toPhysical(1);
+}
+
+function readCssViewport() {
+  return {
+    width:
+      window.visualViewport?.width ||
+      window.innerWidth ||
+      document.documentElement?.clientWidth ||
+      0,
+    height:
+      window.visualViewport?.height ||
+      window.innerHeight ||
+      document.documentElement?.clientHeight ||
+      0,
+  };
+}
+
+async function resolveWinScaleFactor(win, monitor) {
+  try {
+    const winScale = await win.scaleFactor();
+    if (Number.isFinite(winScale) && winScale > 0) return winScale;
+  } catch (e) {
+    console.warn("win.scaleFactor:", e);
+  }
+  if (Number.isFinite(monitor?.scaleFactor) && monitor.scaleFactor > 0) {
+    return monitor.scaleFactor;
+  }
+  return 1;
+}
+
+async function applyVerifiedPhysicalSize(win, targetPhysical) {
+  await win.setSize(makePhysicalSize(targetPhysical.width, targetPhysical.height));
+  let finalSize = targetPhysical;
+  try {
+    const actualInner = await win.innerSize();
+    const compensated = compensateOuterPhysicalSize(
+      targetPhysical,
+      actualInner,
+      targetPhysical,
+    );
+    if (
+      compensated.width !== targetPhysical.width ||
+      compensated.height !== targetPhysical.height
+    ) {
+      await win.setSize(makePhysicalSize(compensated.width, compensated.height));
+      finalSize = compensated;
+    }
+  } catch (e) {
+    console.warn("win.innerSize:", e);
+  }
+  return finalSize;
 }
 
 async function showPaletteAt(x, y, r, g, b, slot) {
@@ -115,52 +205,107 @@ async function showPaletteAt(x, y, r, g, b, slot) {
   }
   const win = getCurrentWindow();
   const monitor = await monitorForPoint(x, y);
-  const targetSize = await resizePaletteForMonitor(win, monitor);
-  const pw = targetSize.width;
-  const ph = targetSize.height;
   const bounds = monitorBounds(monitor);
-
-  let wx, wy;
-  switch (paletteOffset) {
-    case "bottom-left":
-      wx = x - pw - EDGE_GAP; wy = y + EDGE_GAP; break;
-    case "top-right":
-      wx = x + EDGE_GAP; wy = y - ph - EDGE_GAP; break;
-    case "top-left":
-      wx = x - pw - EDGE_GAP; wy = y - ph - EDGE_GAP; break;
-    case "center":
-      wx = x - Math.round(pw / 2); wy = y - Math.round(ph / 2); break;
-    case "bottom-right":
-    default:
-      wx = x + EDGE_GAP; wy = y + EDGE_GAP; break;
-  }
-
-  // Flip to the opposite side if we'd spill off the monitor the cursor is on.
-  if (wx + pw > bounds.right) wx = x - pw - EDGE_GAP;
-  if (wx < bounds.left) wx = x + EDGE_GAP;
-  if (wy + ph > bounds.bottom) wy = y - ph - EDGE_GAP;
-  if (wy < bounds.top) wy = y + EDGE_GAP;
-
-  wx = clampWindowAxis(wx, pw, bounds.left, bounds.right);
-  wy = clampWindowAxis(wy, ph, bounds.top, bounds.bottom);
-
-  await win.setPosition(new PhysicalPosition(wx, wy));
-  await win.show();
-  await win.setFocus();
-}
-
-async function resizePaletteForMonitor(win, monitor) {
-  const measured = measurePaletteLogicalSize(
+  const logicalSize = measurePaletteLogicalSize(
     document.querySelector(".topbar"),
     document.querySelector(".container"),
   );
-  const logicalSize = new LogicalSize(measured.width, measured.height);
-  await win.setSize(logicalSize);
-  await nextFrame();
-  await win.setSize(logicalSize);
 
-  const scaleFactor = monitor?.scaleFactor || window.devicePixelRatio || 1;
-  return logicalSize.toPhysical(scaleFactor);
+  const preMoveWinScale = await resolveWinScaleFactor(win, monitor);
+  const preMoveInner = await win.innerSize().catch(() => null);
+  const preMoveViewport = readCssViewport();
+  const targetMonitorScale =
+    Number.isFinite(monitor?.scaleFactor) && monitor.scaleFactor > 0
+      ? monitor.scaleFactor
+      : preMoveWinScale;
+
+  const initialScale = computeEffectivePhysicalScale({
+    targetWinScale: targetMonitorScale,
+    preMoveWinScale,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    actualInnerWidth: preMoveInner?.width || 0,
+    cssViewportWidth: preMoveViewport.width,
+  });
+  const initialPhysical = toPhysicalPaletteSize(logicalSize, initialScale);
+  let pos = computePalettePlacement(
+    x,
+    y,
+    initialPhysical.width,
+    initialPhysical.height,
+    bounds,
+    paletteOffset,
+    EDGE_GAP,
+  );
+
+  // Move to the target monitor first so Win32/WebView2 adopt that monitor's DPI
+  // context before sizing, then verify innerSize before showing the popup.
+  await win.setPosition(new PhysicalPosition(pos.x, pos.y));
+
+  const activeWinScale = await resolveWinScaleFactor(win, monitor);
+  const targetScale = computeEffectivePhysicalScale({
+    targetWinScale: activeWinScale,
+    preMoveWinScale,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    actualInnerWidth: preMoveInner?.width || 0,
+    cssViewportWidth: preMoveViewport.width,
+  });
+  const targetPhysical = toPhysicalPaletteSize(logicalSize, targetScale);
+  let appliedSize = await applyVerifiedPhysicalSize(win, targetPhysical);
+
+  if (
+    appliedSize.width !== initialPhysical.width ||
+    appliedSize.height !== initialPhysical.height
+  ) {
+    const adjustedPos = computePalettePlacement(
+      x,
+      y,
+      appliedSize.width,
+      appliedSize.height,
+      bounds,
+      paletteOffset,
+      EDGE_GAP,
+    );
+    if (adjustedPos.x !== pos.x || adjustedPos.y !== pos.y) {
+      pos = adjustedPos;
+      await win.setPosition(new PhysicalPosition(pos.x, pos.y));
+    }
+  }
+
+  await win.show();
+  await invoke("mark_palette_shown").catch((e) =>
+    console.warn("mark_palette_shown:", e),
+  );
+
+  // Closed-loop check against the live visible WebView2 CSS viewport (catches
+  // Windows Accessibility TextScaleFactor / custom DPR even on first show).
+  const liveViewport = readCssViewport();
+  const viewportCorrected = computeViewportShortfallPhysicalSize(
+    logicalSize,
+    liveViewport,
+    appliedSize,
+    window.devicePixelRatio || 1,
+  );
+  if (
+    viewportCorrected.width > appliedSize.width ||
+    viewportCorrected.height > appliedSize.height
+  ) {
+    const correctedPos = computePalettePlacement(
+      x,
+      y,
+      viewportCorrected.width,
+      viewportCorrected.height,
+      bounds,
+      paletteOffset,
+      EDGE_GAP,
+    );
+    if (correctedPos.x !== pos.x || correctedPos.y !== pos.y) {
+      pos = correctedPos;
+      await win.setPosition(new PhysicalPosition(pos.x, pos.y));
+    }
+    appliedSize = await applyVerifiedPhysicalSize(win, viewportCorrected);
+  }
+
+  dlog(`palette shown x=${pos.x} y=${pos.y} w=${appliedSize.width} h=${appliedSize.height}`);
 }
 
 async function preparePaletteWindow() {
@@ -171,11 +316,22 @@ async function preparePaletteWindow() {
   } catch (e) {
     console.warn("prepare availableMonitors:", e);
   }
-  await resizePaletteForMonitor(win, monitor);
-}
-
-function nextFrame() {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  const logicalSize = measurePaletteLogicalSize(
+    document.querySelector(".topbar"),
+    document.querySelector(".container"),
+  );
+  const winScale = await resolveWinScaleFactor(win, monitor);
+  const actualInner = await win.innerSize().catch(() => null);
+  const cssViewport = readCssViewport();
+  const effectiveScale = computeEffectivePhysicalScale({
+    targetWinScale: monitor?.scaleFactor || winScale,
+    preMoveWinScale: winScale,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    actualInnerWidth: actualInner?.width || 0,
+    cssViewportWidth: cssViewport.width,
+  });
+  const targetPhysical = toPhysicalPaletteSize(logicalSize, effectiveScale);
+  await applyVerifiedPhysicalSize(win, targetPhysical);
 }
 
 async function monitorForPoint(x, y) {
@@ -222,12 +378,8 @@ function distanceToMonitor(monitor, x, y) {
   return (x - cx) ** 2 + (y - cy) ** 2;
 }
 
-function clampWindowAxis(pos, size, min, max) {
-  if (size >= max - min) return min;
-  return Math.max(min, Math.min(pos, max - size));
-}
-
 async function bootstrap() {
+  debugTrace = await invoke("debug_enabled").catch(() => false);
   renderWheel();
   slider.render(currentL);
   setColor(currentHex, { sync: false });
@@ -245,6 +397,7 @@ async function bootstrap() {
   });
 
   listen("color-update", (evt) => {
+    if (wheelPtrId !== null || sliderPtrId !== null) return;
     const { r, g, b, slot } = evt.payload;
     if (slot != null) currentSlot = slot;
     const hex = rgbToHex(r / 255, g / 255, b / 255);
@@ -255,6 +408,10 @@ async function bootstrap() {
   listen("show-palette", (evt) => {
     const { x, y, r, g, b, slot } = evt.payload;
     showPaletteAt(x, y, r, g, b, slot);
+  });
+
+  listen("palette-hidden", () => {
+    dlog("palette-hidden");
   });
 
   listen("qr-scan-status", (evt) => {
@@ -281,7 +438,14 @@ async function bootstrap() {
     const settings = await invoke("get_settings");
     if (settings) {
       language = settings.language || "en";
-      if (settings.wheel_type) swapWheel(settings.wheel_type);
+      if (typeof settings.gamut_warning === "boolean") {
+        gamutWarning = settings.gamut_warning;
+      }
+      if (settings.wheel_type) {
+        swapWheel(settings.wheel_type);
+      } else {
+        applyGamutWarningState();
+      }
       if (settings.palette_offset) {
         paletteOffset = settings.palette_offset;
       }
@@ -295,10 +459,20 @@ async function bootstrap() {
     paletteOffset = evt.payload;
   });
 
+  listen("gamut-warning-changed", (evt) => {
+    if (typeof evt.payload === "boolean") {
+      gamutWarning = evt.payload;
+      applyGamutWarningState();
+    }
+  });
+
   listen("settings-changed", (evt) => {
     const settings = evt.payload || {};
     language = settings.language || language;
     if (settings.palette_offset) paletteOffset = settings.palette_offset;
+    if (typeof settings.gamut_warning === "boolean") {
+      gamutWarning = settings.gamut_warning;
+    }
     applyGamutWarningState();
     refreshPaletteInfo();
   });
@@ -400,7 +574,19 @@ gamutBtn.addEventListener("click", () => {
   if (!wheelSupportsGamutWarning()) return;
   gamutWarning = !gamutWarning;
   applyGamutWarningState();
+  invoke("set_gamut_warning", { enabled: gamutWarning }).catch((e) =>
+    console.warn("set_gamut_warning:", e),
+  );
 });
+
+// Prevent accidental Ctrl+wheel zoom gestures on the fixed-layout popup.
+window.addEventListener(
+  "wheel",
+  (e) => {
+    if (e.ctrlKey) e.preventDefault();
+  },
+  { passive: false },
+);
 
 bootstrap();
 window.__luma = { wheel, slider, setColor, setLightness, invoke };

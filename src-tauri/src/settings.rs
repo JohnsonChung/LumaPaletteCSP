@@ -21,6 +21,10 @@ pub struct Settings {
     /// Custom global shortcut accelerator string. Empty string disables it.
     #[serde(default = "default_hotkey")]
     pub global_hotkey: String,
+    /// Whether `global_hotkey` is active. Lets the user switch the shortcut off
+    /// without losing the key they configured.
+    #[serde(default)]
+    pub hotkey_enabled: bool,
     /// Whether ALT+left-click should summon Luma after CSP's own eyedropper
     /// commits the sampled brush color.
     #[serde(default = "always_true")]
@@ -40,6 +44,9 @@ pub struct Settings {
     /// "center"       (pin at cursor, palette centered on cursor).
     #[serde(default = "default_palette_offset")]
     pub palette_offset: String,
+    /// Whether out-of-sRGB regions are masked on perceptual wheels (OKLCH / Lab).
+    #[serde(default = "always_true")]
+    pub gamut_warning: bool,
 }
 
 fn default_hotkey() -> String {
@@ -63,10 +70,23 @@ impl Default for Settings {
             language: default_language(),
             wheel_type: "oklch".into(),
             global_hotkey: default_hotkey(),
+            hotkey_enabled: false,
             show_after_alt_pick: true,
             has_seen_welcome: false,
             notify_on_startup: true,
             palette_offset: default_palette_offset(),
+            gamut_warning: true,
+        }
+    }
+}
+
+impl Settings {
+    /// The accelerator the hook should listen for: empty when disabled.
+    pub fn active_hotkey(&self) -> String {
+        if self.hotkey_enabled {
+            self.global_hotkey.clone()
+        } else {
+            String::new()
         }
     }
 }
@@ -94,6 +114,19 @@ pub fn exe_dir_is_writable() -> bool {
     }
 }
 
+pub fn parse_settings_str(txt: &str) -> Settings {
+    let mut settings: Settings = serde_json::from_str(txt).unwrap_or_default();
+    // Save files written before `hotkey_enabled` existed signalled "on" by a
+    // non-empty hotkey; preserve that so upgrading doesn't silently disable it.
+    let has_enabled_field = serde_json::from_str::<serde_json::Value>(txt)
+        .map(|v| v.get("hotkey_enabled").is_some())
+        .unwrap_or(false);
+    if !has_enabled_field {
+        settings.hotkey_enabled = !settings.global_hotkey.is_empty();
+    }
+    settings
+}
+
 pub fn load() -> Settings {
     let Some(path) = settings_path() else {
         return Settings::default();
@@ -101,7 +134,7 @@ pub fn load() -> Settings {
     let Ok(txt) = fs::read_to_string(&path) else {
         return Settings::default();
     };
-    serde_json::from_str(&txt).unwrap_or_default()
+    parse_settings_str(&txt)
 }
 
 pub fn save(s: &Settings) {
@@ -136,5 +169,65 @@ impl SettingsStore {
 impl Default for SettingsStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_settings_str, Settings};
+
+    #[test]
+    fn default_settings_enable_gamut_warning() {
+        let s = Settings::default();
+        assert!(s.gamut_warning);
+        assert!(!s.hotkey_enabled);
+        assert_eq!(s.active_hotkey(), "");
+        assert_eq!(s.wheel_type, "oklch");
+    }
+
+    #[test]
+    fn legacy_settings_json_without_gamut_warning_defaults_to_true() {
+        let legacy = r#"{
+            "restrict_to_csp": false,
+            "wheel_type": "oklch",
+            "palette_offset": "bottom-right"
+        }"#;
+        let parsed = parse_settings_str(legacy);
+        assert!(parsed.gamut_warning);
+        assert!(!parsed.hotkey_enabled);
+    }
+
+    #[test]
+    fn explicit_gamut_warning_false_is_preserved() {
+        let saved = r#"{
+            "restrict_to_csp": true,
+            "wheel_type": "oklch",
+            "gamut_warning": false
+        }"#;
+        let parsed = parse_settings_str(saved);
+        assert!(!parsed.gamut_warning);
+    }
+
+    #[test]
+    fn legacy_non_empty_hotkey_auto_enables_hotkey_enabled_while_explicit_false_keeps_key() {
+        let legacy_with_key = r#"{
+            "restrict_to_csp": true,
+            "wheel_type": "oklch",
+            "global_hotkey": "Alt+P"
+        }"#;
+        let migrated = parse_settings_str(legacy_with_key);
+        assert!(migrated.hotkey_enabled);
+        assert_eq!(migrated.active_hotkey(), "Alt+P");
+
+        let disabled_with_saved_key = r#"{
+            "restrict_to_csp": true,
+            "wheel_type": "oklch",
+            "global_hotkey": "`",
+            "hotkey_enabled": false
+        }"#;
+        let disabled = parse_settings_str(disabled_with_saved_key);
+        assert!(!disabled.hotkey_enabled);
+        assert_eq!(disabled.global_hotkey, "`");
+        assert_eq!(disabled.active_hotkey(), "");
     }
 }

@@ -1,20 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createWheel } from "../src/wheel.js";
+import { createWheel, WHEEL_RADIUS } from "../src/wheel.js";
 import { SliderRenderer } from "../src/slider.js";
 
 function fakeContext() {
   return {
     arc() {},
     beginPath() {},
+    clearRect() {},
     createImageData(width, height) {
-      return { data: new Uint8ClampedArray(width * height * 4) };
+      return { width, height, data: new Uint8ClampedArray(width * height * 4) };
     },
     fill() {},
+    fillRect() {},
     lineTo() {},
     moveTo() {},
     putImageData() {},
+    setTransform() {},
     stroke() {},
   };
 }
@@ -55,6 +58,39 @@ for (const type of ["oklch", "hsv", "hsl", "lab"]) {
     assert.deepEqual(wheel.getSelectedPoint(), interactedPoint);
   });
 }
+
+test("OKLCH wheel masks out-of-sRGB pixels by default and reveals clamped rim when toggled off", () => {
+  const wheel = createWheel(fakeCanvas(), "oklch");
+  assert.equal(wheel.gamutWarning, true);
+
+  // At L=0.53, near the top of the circle (x = WHEEL_RADIUS, y = 4) has high chroma
+  // in yellow-orange hue that exceeds sRGB (matches OKLCHdemo.png top gray sector).
+  wheel.render(0.53);
+  const size = WHEEL_RADIUS * 2;
+  const sampleIdx = (4 * size + WHEEL_RADIUS) * 4;
+  const masked = Array.from(wheel.cachedImage.data.slice(sampleIdx, sampleIdx + 4));
+  assert.deepEqual(masked, [80, 80, 82, 255]);
+
+  // Toggling gamut warning off fills the same pixel with its gamut-clamped sRGB color.
+  wheel.setGamutWarning(false);
+  const unmasked = Array.from(wheel.cachedImage.data.slice(sampleIdx, sampleIdx + 4));
+  assert.notDeepEqual(unmasked, [80, 80, 82, 255]);
+});
+
+test("Lab wheel masks out-of-sRGB pixels by default and reveals clamped colors when toggled off", () => {
+  const wheel = createWheel(fakeCanvas(), "lab");
+  assert.equal(wheel.gamutWarning, true);
+
+  wheel.render(0.53);
+  const size = WHEEL_RADIUS * 2;
+  const cornerIdx = (0 * size + 0) * 4; // (a=-128, b=128) is outside sRGB at L=53
+  const masked = Array.from(wheel.cachedImage.data.slice(cornerIdx, cornerIdx + 4));
+  assert.deepEqual(masked, [78, 78, 82, 255]);
+
+  wheel.setGamutWarning(false);
+  const unmasked = Array.from(wheel.cachedImage.data.slice(cornerIdx, cornerIdx + 4));
+  assert.notDeepEqual(unmasked, [78, 78, 82, 255]);
+});
 
 test("slider exposes the complete 0 to 100 percent range", () => {
   const slider = new SliderRenderer(fakeCanvas());

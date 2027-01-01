@@ -2,6 +2,7 @@ pub mod color;
 pub mod commands;
 pub mod csp;
 pub mod csp_process;
+pub mod diag;
 pub mod input_hook;
 pub mod qr;
 pub mod settings;
@@ -56,22 +57,36 @@ pub fn run() {
             }
             status::set(&app.handle(), Phase::WaitingForCsp);
 
-            // ALT+click hook — posts into main thread via an event.
+            // ALT+click + outside-press hook — posts off the hook thread so
+            // window calls never stall low-level mouse/pen input.
             let hook_handle = app.handle().clone();
-            input_hook::install_alt_click(move |x, y| {
-                commands::sample_after_alt_pick(&hook_handle, x, y);
-            });
+            let outside_handle = app.handle().clone();
+            input_hook::install_alt_click(
+                move |x, y| {
+                    commands::sample_after_alt_pick(&hook_handle, x, y);
+                },
+                move || {
+                    let handle = outside_handle.clone();
+                    thread::spawn(move || commands::hide_palette(&handle, "outside-press"));
+                },
+            );
 
             let shortcut_settings_handle = app.handle().clone();
             let shortcut_action_handle = app.handle().clone();
+            let escape_handle = app.handle().clone();
             input_hook::install_shortcut(
                 move || {
                     let state: tauri::State<'_, AppState> = shortcut_settings_handle.state();
-                    state.settings.get().global_hotkey
+                    state.settings.get().active_hotkey()
                 },
                 move || {
                     let (x, y) = get_cursor_pos();
-                    commands::sample_and_show(&shortcut_action_handle, x, y);
+                    commands::sample_and_show(&shortcut_action_handle, x, y, 0);
+                },
+                move || {
+                    // Off the hook thread: window calls must not stall it.
+                    let handle = escape_handle.clone();
+                    thread::spawn(move || commands::hide_palette(&handle, "escape"));
                 },
             );
 
@@ -85,9 +100,9 @@ pub fn run() {
 
             let show_handle = app.handle().clone();
             app.listen("tray-show-palette", move |_| {
-                // Tray left-click → sample at last known cursor via OS.
+                // Tray trigger → sample immediately at last known cursor via OS.
                 let (x, y) = get_cursor_pos();
-                commands::sample_and_show(&show_handle, x, y);
+                commands::sample_and_show(&show_handle, x, y, 0);
             });
 
             let rescan_handle = app.handle().clone();
@@ -111,10 +126,6 @@ pub fn run() {
                         .map(|c| c.connected)
                         .unwrap_or(false);
                     if !connected {
-                        // CSP just appeared. Give it a few seconds to finish
-                        // booting its Companion server, then try the saved
-                        // session first (new generation, same IP) and only
-                        // fall back to a full QR scan if that fails.
                         let app = proc_handle.clone();
                         thread::spawn(move || {
                             thread::sleep(Duration::from_secs(4));
@@ -157,12 +168,12 @@ pub fn run() {
             });
 
             // Heartbeat thread — also watches for dropped connections and
-            // auto-starts a QR re-scan when the socket dies (subject to CSP
-            // process gating).
+            // auto-starts a QR re-scan when the socket dies.
             let hb_handle = app.handle().clone();
             thread::spawn(move || loop {
                 thread::sleep(Duration::from_secs(3));
                 let state: tauri::State<'_, AppState> = hb_handle.state();
+                let mut change = None;
                 let dropped = {
                     let mut slot = state.csp.lock().unwrap();
                     if let Some(conn) = slot.as_mut() {
@@ -171,12 +182,16 @@ pub fn run() {
                             *slot = None;
                             true
                         } else {
+                            change = conn.take_color_change();
                             false
                         }
                     } else {
                         false
                     }
                 };
+                if let Some((rgb, idx)) = change {
+                    commands::emit_color(&hb_handle, rgb, idx);
+                }
                 if dropped {
                     let _ = hb_handle.emit(
                         "connection-status",
@@ -191,6 +206,35 @@ pub fn run() {
                 }
             });
 
+            // Color poll — CSP has no push channel (Sync* is the only read API),
+            // so while the palette is visible poll every 250ms and forward real
+            // changes. Backs off for 700ms after our own writes so a read-back
+            // never fights a drag in progress.
+            let poll_handle = app.handle().clone();
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_millis(250));
+                if !input_hook::palette_visible() {
+                    continue;
+                }
+                let state: tauri::State<'_, AppState> = poll_handle.state();
+                let change = {
+                    let mut slot = state.csp.lock().unwrap();
+                    match slot.as_mut() {
+                        Some(conn)
+                            if conn.connected
+                                && !conn.recently_set(Duration::from_millis(700)) =>
+                        {
+                            conn.poll_color();
+                            conn.take_color_change()
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((rgb, idx)) = change {
+                    commands::emit_color(&poll_handle, rgb, idx);
+                }
+            });
+
             // CLI arg: a QR URL bypasses the scan entirely.
             if let Some(url) = cli_qr_url() {
                 let url_handle = app.handle().clone();
@@ -202,18 +246,24 @@ pub fn run() {
                 });
             }
 
-            // Hide the main window when it loses focus (click-outside-to-dismiss).
+            // Hide the main window when it loses focus (e.g. Alt+Tab after clicking
+            // inside the palette), record its HWND for outside-click detection,
+            // and reset any persisted WebView2 zoom factor back to 1.0.
             if let Some(win) = app.get_webview_window("main") {
-                let win_clone = win.clone();
+                let _ = win.set_zoom(1.0);
+                #[cfg(target_os = "windows")]
+                if let Ok(raw_hwnd) = win.hwnd() {
+                    input_hook::set_palette_hwnd(raw_hwnd.0 as isize);
+                }
+                let focus_handle = app.handle().clone();
                 win.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
-                        let _ = win_clone.hide();
+                        commands::hide_palette(&focus_handle, "focus-lost");
                     }
                 });
             }
 
-            // Settings window closes to tray; the palette window keeps its own
-            // click-outside-to-hide behavior above.
+            // Settings window closes to tray.
             if let Some(win) = app.get_webview_window("settings") {
                 let win_clone = win.clone();
                 win.on_window_event(move |event| {
@@ -229,7 +279,7 @@ pub fn run() {
                 let state: tauri::State<'_, AppState> = app.state();
                 state.settings.update(|s| s.has_seen_welcome = true);
             } else if startup_settings.notify_on_startup {
-                status::notify_startup(&app.handle(), &startup_settings.global_hotkey);
+                status::notify_startup(&app.handle(), &startup_settings.active_hotkey());
             }
 
             Ok(())
@@ -251,10 +301,16 @@ pub fn run() {
             commands::get_settings,
             commands::set_wheel_type,
             commands::set_palette_offset,
+            commands::set_gamut_warning,
             commands::set_show_after_alt_pick,
             commands::set_language,
             commands::set_global_hotkey,
+            commands::set_hotkey_enabled,
             commands::show_palette_at_cursor,
+            commands::mark_palette_shown,
+            commands::dismiss_palette,
+            commands::debug_enabled,
+            commands::debug_log,
             commands::start_qr_scan,
             commands::stop_qr_scan,
         ])
